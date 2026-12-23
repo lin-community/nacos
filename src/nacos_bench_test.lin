@@ -1,0 +1,138 @@
+//! Performance benchmarks for `nacos` (Layer 4).
+//!
+//! Covers all 4 required Spec 38 E2-3 benchmarks with `b.Keep(...)` and rotating
+//! deterministic payloads to avoid constant folding or single-sample shortcuts.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+fun BuildNacosInstancesJson(count: I64) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("{\"code\":0,\"data\":{\"hosts\":[")
+	var i: I64 = 0
+	for i < count {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.Append("{\"ip\":\"10.0.")
+		sb.AppendI64(i / 256)
+		sb.AppendByte(b'.')
+		sb.AppendI64(i % 256)
+		sb.Append("\",\"port\":")
+		sb.AppendI64(8080 + i % 100)
+		sb.Append(",\"weight\":")
+		sb.AppendI64(1 + i % 5)
+		sb.Append(",\"healthy\":true,\"enabled\":true,\"metadata\":{\"zone\":\"z")
+		sb.AppendI64(i % 3)
+		sb.Append("\"}}")
+		i += 1
+	}
+	sb.Append("]}}")
+	sb.Build()
+}
+
+fun BuildConsulServicesJson(count: I64) -> String {
+	let sb = StringBuilder.New()
+	sb.AppendByte(b'[')
+	var i: I64 = 0
+	for i < count {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.Append("{\"Node\":{\"Address\":\"10.1.0.1\"},\"Service\":{\"Address\":\"10.2.")
+		sb.AppendI64(i / 256)
+		sb.AppendByte(b'.')
+		sb.AppendI64(i % 256)
+		sb.Append("\",\"Port\":")
+		sb.AppendI64(9000 + i % 100)
+		sb.Append(",\"Weights\":{\"Passing\":")
+		sb.AppendI64(1 + i % 4)
+		sb.Append("},\"Meta\":{\"dc\":\"dc1\"}},\"Checks\":[{\"Status\":\"passing\"}]}")
+		i += 1
+	}
+	sb.AppendByte(b']')
+	sb.Build()
+}
+
+@Bench
+fun BenchMd5ConfigDigest(b: ^testing.Bench) {
+	let base = "server:\n  port: 8080\n  tomcat:\n    max-threads: 200\nspring:\n  application:\n    name: payment-service\n  datasource:\n    url: jdbc:postgresql://db.internal:5432/payments\n    pool-size: 32\n"
+	let sb = StringBuilder.New()
+	var k: I64 = 0
+	for k < 24 {
+		sb.Append(base)
+		k += 1
+	}
+	let sampleA = sb.Build()
+	let sampleB = sampleA + "feature.flag: true\n"
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0]
+		let s = if idx & 1 == 0 { sampleA } else { sampleB }
+		b.Keep(Md5TextHex(s))
+		counter.Set(0, idx + 1)
+	})
+}
+
+@Bench
+fun BenchSelectWeightedInstance(b: ^testing.Bench) {
+	let instances: List[ServiceInstance] = []
+	var k: I64 = 0
+	for k < 32 {
+		instances.Push(ServiceInstance{
+			ip: "10.0.0." + (k + 1).ToString()
+			port: 8080 + k
+			weight: (1 + k % 7) as F64
+			healthy: k % 9 != 0
+		})
+		k += 1
+	}
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let i = counter[0]
+		let idx = match SelectWeightedIndex(instances.AsSlice(), i) {
+			.Ok(v) => v
+			.Err(_) => -1
+		}
+		b.Keep(idx)
+		counter.Set(0, i + 1)
+	})
+}
+
+@Bench
+fun BenchParseNacosInstances(b: ^testing.Bench) {
+	let payloadA = BuildNacosInstancesJson(32)
+	let payloadB = BuildNacosInstancesJson(33)
+	let limits = RegistryLimits.Default()
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let i = counter[0]
+		let src = if i & 1 == 0 { payloadA } else { payloadB }
+		let n = match ParseNacosInstances(src, limits) {
+			.Ok(list) => list.Len()
+			.Err(_) => -1
+		}
+		b.Keep(n)
+		counter.Set(0, i + 1)
+	})
+}
+
+@Bench
+fun BenchParseConsulServices(b: ^testing.Bench) {
+	let payloadA = BuildConsulServicesJson(32)
+	let payloadB = BuildConsulServicesJson(33)
+	let limits = RegistryLimits.Default()
+	let counter: List[I64] = [0]
+	b.Iter(() => {
+		let i = counter[0]
+		let src = if i & 1 == 0 { payloadA } else { payloadB }
+		let n = match ParseConsulServices(src, limits) {
+			.Ok(list) => list.Len()
+			.Err(_) => -1
+		}
+		b.Keep(n)
+		counter.Set(0, i + 1)
+	})
+}

@@ -1,0 +1,303 @@
+//! Layer 1 (RFC 1321 MD5, codec, selector, validation), Layer 2 (adversarial matrix),
+//! and pure-core stress tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.encoding
+import std.strings
+import std.testing
+
+@Test
+fun TestMd5Rfc1321Vectors(t: ^testing.Test) {
+	t.Equal(Md5TextHex(""), "d41d8cd98f00b204e9800998ecf8427e")
+	t.Equal(Md5TextHex("a"), "0cc175b9c0f1b6a831c399e269772661")
+	t.Equal(Md5TextHex("abc"), "900150983cd24fb0d6963f7d28e17f72")
+	t.Equal(Md5TextHex("message digest"), "f96b697d7cb7938d525a2f31aaf161d0")
+	t.Equal(Md5TextHex("abcdefghijklmnopqrstuvwxyz"), "c3fcd3d76192e4007dfb496cca67e13b")
+	t.Equal(Md5TextHex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"), "d174ab98d277d9f5a5611c2c9f419d9f")
+	t.Equal(Md5TextHex("12345678901234567890123456789012345678901234567890123456789012345678901234567890"), "57edf4a22be3c955ac49da2e2107b67a")
+}
+
+@Test
+fun TestMd5StreamingMatchesOneShot(t: ^testing.Test) {
+	let payload = "server:\n  port: 8080\nspring:\n  application:\n    name: order-service\n  datasource:\n    url: jdbc:mysql://127.0.0.1:3306/orders\n"
+	let expected = Md5TextHex(payload)
+	var h = Md5Hasher.New()
+	let bytes = payload.Bytes()
+	var off: I64 = 0
+	let step: I64 = 17
+	for off < bytes.Len() {
+		let end = if off + step < bytes.Len() { off + step } else { bytes.Len() }
+		h.Update(bytes[off..end])
+		off = end
+	}
+	t.Equal(h.FinishHex(), expected)
+}
+
+@Test
+fun TestValidateBaseUrl(t: ^testing.Test) {
+	match ValidateBaseUrl("http://127.0.0.1:8848/") {
+		.Ok(u) => t.Equal(u, "http://127.0.0.1:8848")
+		.Err(e) => t.Fail("expected valid http url: " + e.ToString())
+	}
+	match ValidateBaseUrl("https://nacos.example.com/prefix///") {
+		.Ok(u) => t.Equal(u, "https://nacos.example.com/prefix")
+		.Err(e) => t.Fail("expected valid https url: " + e.ToString())
+	}
+	let badUrls: List[String] = ["", "ftp://127.0.0.1:21", "file:///etc/passwd", "javascript:alert(1)", "http://", "http://:8848", "http://user:pass@127.0.0.1:8848", "http://127.0.0.1:8848?foo=bar", "http://127.0.0.1:8848#frag", "http://127.0.0.1:8848\r\nX-Inject: 1", "http://127.0.0.1:8848/a/../b", "http://127.0.0.1:8848\\evil", "http://127.0.0.1:8848\0"]
+	var i: I64 = 0
+	for i < badUrls.Len() {
+		match ValidateBaseUrl(badUrls[i]) {
+			.Ok(u) => t.Fail("expected rejection for bad baseUrl: " + u)
+			.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestValidateIdentifiersAndKeysAdversarial(t: ^testing.Test) {
+	t.Assert(ValidateIdentifier("dataId", "app-prod.yaml", false).IsOk())
+	t.Assert(ValidateIdentifier("namespace", "", true).IsOk())
+	t.Assert(ValidateIdentifier("group", "DEFAULT_GROUP", false).IsOk())
+	t.Assert(ValidateIdentifier("serviceName", "com.example:orders-v2", false).IsOk())
+
+	let badIds: List[String] = ["", "a/b", "a\\b", "../secret", "foo..bar", "bad\r\nheader", "bad\nline", "bad\0nul", "bad?query", "bad#frag"]
+	var i: I64 = 0
+	for i < badIds.Len() {
+		match ValidateIdentifier("dataId", badIds[i], false) {
+			.Ok(_) => t.Fail("expected rejection for bad identifier at index " + i.ToString())
+			.Err(e) => t.Equal(e.kind.ToString(), "InvalidName")
+		}
+		i += 1
+	}
+
+	t.Assert(ValidateConsulKey("config/prod/db-host").IsOk())
+	let badKeys: List[String] = ["", "/leading/slash", "trailing/slash/", "double//slash", "a/../b", "a/./b", "a\\b", "a?b=1", "a#frag", "a\r\nb", "a\0b"]
+	i = 0
+	for i < badKeys.Len() {
+		match ValidateConsulKey(badKeys[i]) {
+			.Ok(_) => t.Fail("expected rejection for bad consul key at index " + i.ToString())
+			.Err(e) => t.Equal(e.kind.ToString(), "InvalidName")
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestValidateInstanceAndMd5(t: ^testing.Test) {
+	t.Assert(ValidateInstance(ServiceInstance{ ip: "10.0.0.1"; port: 8080; weight: 2.5 }).IsOk())
+	t.Assert(ValidateInstance(ServiceInstance{ ip: "10.0.0.1"; port: 0 }).IsErr())
+	t.Assert(ValidateInstance(ServiceInstance{ ip: "10.0.0.1"; port: 65536 }).IsErr())
+	t.Assert(ValidateInstance(ServiceInstance{ ip: "10.0.0.1\r\nX:1"; port: 8080 }).IsErr())
+	t.Assert(ValidateInstance(ServiceInstance{ ip: "10.0.0.1"; port: 8080; weight: -1.0 }).IsErr())
+	t.Assert(ValidateInstance(ServiceInstance{ ip: "10.0.0.1"; port: 8080; weight: 0.0 / 0.0 }).IsErr())
+	t.Assert(ValidateInstance(ServiceInstance{ ip: "10.0.0.1"; port: 8080; metadata: ["bad\nkey": "v"] }).IsErr())
+	t.Assert(ValidateInstance(ServiceInstance{ ip: "10.0.0.1"; port: 8080; metadata: ["k": "bad\0val"] }).IsErr())
+
+	t.Assert(ValidateMd5Hex("").IsOk())
+	t.Assert(ValidateMd5Hex("d41d8cd98f00b204e9800998ecf8427e").IsOk())
+	t.Assert(ValidateMd5Hex("short").IsErr())
+	t.Assert(ValidateMd5Hex("g41d8cd98f00b204e9800998ecf8427e").IsErr())
+}
+
+@Test
+fun TestWatchPayloadEncodeAndParse(t: ^testing.Test) {
+	let encoded = EncodeNacosWatchListening("app.yaml", "DEFAULT_GROUP", "abc123", "public")
+	t.Equal(encoded, "app.yaml\x02DEFAULT_GROUP\x02abc123\x01")
+	let withNs = EncodeNacosWatchListening("app.yaml", "PROD", "abc123", "tenant-1")
+	t.Equal(withNs, "app.yaml\x02PROD\x02abc123\x02tenant-1\x01")
+
+	t.Assert(!ParseNacosWatchResponse("", "app.yaml", "DEFAULT_GROUP"))
+	t.Assert(ParseNacosWatchResponse("app.yaml%02DEFAULT_GROUP%01", "app.yaml", "DEFAULT_GROUP"))
+	t.Assert(ParseNacosWatchResponse("other.yaml%02DEFAULT_GROUP%01app.yaml%02DEFAULT_GROUP%02ns1%01", "app.yaml", "DEFAULT_GROUP"))
+	t.Assert(!ParseNacosWatchResponse("other.yaml%02DEFAULT_GROUP%01", "app.yaml", "DEFAULT_GROUP"))
+}
+
+@Test
+fun TestParseNacosInstancesAndLimits(t: ^testing.Test) {
+	let v2Json = "{\"code\":0,\"message\":\"success\",\"data\":{\"hosts\":[{\"ip\":\"10.0.0.1\",\"port\":8080,\"weight\":3.0,\"healthy\":true,\"enabled\":true,\"metadata\":{\"zone\":\"a\"}},{\"ip\":\"10.0.0.2\",\"port\":8081,\"weight\":1.0,\"healthy\":false,\"enabled\":true},{\"ip\":\"10.0.0.3\",\"port\":8082,\"weight\":2.0,\"healthy\":true,\"enabled\":false}]}}"
+	let limits = RegistryLimits{ maxInstances: 3 }
+	match ParseNacosInstances(v2Json, limits) {
+		.Ok(list) => {
+			t.Equal(list.Len(), 3)
+			t.Equal(list[0].ip, "10.0.0.1")
+			t.Equal(list[0].port, 8080)
+			t.Assert(list[0].healthy)
+			t.Equal(list[0].metadata.GetOr("zone", ""), "a")
+			t.Assert(!list[1].healthy)
+			t.Assert(!list[2].healthy)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// Exact boundary: maxInstances = 2 must reject 3 instances with LimitExceeded.
+	let tight = RegistryLimits{ maxInstances: 2 }
+	match ParseNacosInstances(v2Json, tight) {
+		.Ok(_) => t.Fail("expected LimitExceeded")
+		.Err(e) => t.Equal(e.kind.ToString(), "LimitExceeded")
+	}
+
+	// v1 format compatibility.
+	let v1Json = "{\"hosts\":[{\"ip\":\"192.168.1.5\",\"port\":9000,\"weight\":5,\"healthy\":true}]}"
+	match ParseNacosInstances(v1Json, limits) {
+		.Ok(list) => {
+			t.Equal(list.Len(), 1)
+			t.Equal(list[0].Endpoint(), "192.168.1.5:9000")
+		}
+		.Err(e) => t.Fail("unexpected v1 parse error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestParseNacosConfigBudgetBoundary(t: ^testing.Test) {
+	let payload = "{\"code\":0,\"data\":\"hello\"}"
+	// Exact boundary: payload length passes.
+	let exactLimits = RegistryLimits{ maxConfigBytes: payload.Len() }
+	match ParseNacosConfigResponse(payload, exactLimits) {
+		.Ok(s) => t.Equal(s, "hello")
+		.Err(e) => t.Fail("expected ok at exact limit: " + e.ToString())
+	}
+	// Limit - 1 fails with LimitExceeded.
+	let smallLimits = RegistryLimits{ maxConfigBytes: payload.Len() - 1 }
+	match ParseNacosConfigResponse(payload, smallLimits) {
+		.Ok(_) => t.Fail("expected LimitExceeded")
+		.Err(e) => t.Equal(e.kind.ToString(), "LimitExceeded")
+	}
+	// Code 20004 maps to NotFound.
+	match ParseNacosConfigResponse("{\"code\":20004,\"message\":\"not found\"}", RegistryLimits{ maxConfigBytes: 128 }) {
+		.Ok(_) => t.Fail("expected NotFound")
+		.Err(e) => t.Equal(e.kind.ToString(), "NotFound")
+	}
+}
+
+@Test
+fun TestParseConsulKvAndServicesAndLimits(t: ^testing.Test) {
+	let b64 = encoding.Base64Encode("db=postgres".Bytes())
+	let kvJson = "[{\"Key\":\"app/db\",\"Value\":\"" + b64 + "\"}]"
+	let limits = RegistryLimits{ maxConfigBytes: 11; maxInstances: 2 }
+	match ParseConsulKvValue(kvJson, limits) {
+		.Ok(opt) => {
+			match opt {
+				.Some(v) => t.Equal(v, "db=postgres")
+				.None => t.Fail("expected Some value")
+			}
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+	// Limit exceeded when maxConfigBytes = 10 for 11-byte decoded value.
+	let tightKv = RegistryLimits{ maxConfigBytes: 10 }
+	match ParseConsulKvValue(kvJson, tightKv) {
+		.Ok(_) => t.Fail("expected LimitExceeded for consul KV")
+		.Err(e) => t.Equal(e.kind.ToString(), "LimitExceeded")
+	}
+	// Null value yields None.
+	match ParseConsulKvValue("[{\"Key\":\"empty\",\"Value\":null}]", limits) {
+		.Ok(opt) => t.Assert(opt.IsNone())
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	let svcJson = "[{\"Node\":{\"Address\":\"10.1.0.1\"},\"Service\":{\"Address\":\"\",\"Port\":8080,\"Weights\":{\"Passing\":4},\"Meta\":{\"ver\":\"1\"}},\"Checks\":[{\"Status\":\"passing\"}]},{\"Node\":{\"Address\":\"10.1.0.2\"},\"Service\":{\"Address\":\"10.1.0.9\",\"Port\":8081,\"Weights\":{\"Passing\":2}},\"Checks\":[{\"Status\":\"critical\"}]}]"
+	match ParseConsulServices(svcJson, limits) {
+		.Ok(list) => {
+			t.Equal(list.Len(), 2)
+			t.Equal(list[0].ip, "10.1.0.1")
+			t.Equal(list[0].port, 8080)
+			t.Assert(list[0].healthy)
+			t.Equal(list[0].metadata.GetOr("ver", ""), "1")
+			t.Equal(list[1].ip, "10.1.0.9")
+			t.Assert(!list[1].healthy)
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+	let tightSvc = RegistryLimits{ maxInstances: 1 }
+	match ParseConsulServices(svcJson, tightSvc) {
+		.Ok(_) => t.Fail("expected LimitExceeded for consul services")
+		.Err(e) => t.Equal(e.kind.ToString(), "LimitExceeded")
+	}
+}
+
+@Test
+fun TestSmoothWeightedAndStress(t: ^testing.Test) {
+	let insts: List[ServiceInstance] = [ServiceInstance{
+		ip: "a"
+		port: 1
+		weight: 5.0
+		healthy: true
+	}, ServiceInstance{
+		ip: "b"
+		port: 2
+		weight: 1.0
+		healthy: true
+	}, ServiceInstance{
+		ip: "c"
+		port: 3
+		weight: 1.0
+		healthy: true
+	}, ServiceInstance{
+		ip: "dead"
+		port: 4
+		weight: 99.0
+		healthy: false
+	}]
+	var cw: List[F64] = []
+	var countA: I64 = 0
+	var countB: I64 = 0
+	var countC: I64 = 0
+	let iterations: I64 = 7000
+	var i: I64 = 0
+	for i < iterations {
+		match SelectSmoothWeightedIndex(insts.AsSlice(), var cw) {
+			.Ok(idx) => {
+				if idx == 0 {
+					countA += 1
+				} else if idx == 1 {
+					countB += 1
+				} else if idx == 2 {
+					countC += 1
+				} else {
+					t.Fail("selected unhealthy instance")
+				}
+			}
+			.Err(e) => t.Fail("unexpected selector error: " + e.ToString())
+		}
+		i += 1
+	}
+	t.Equal(countA, 5000)
+	t.Equal(countB, 1000)
+	t.Equal(countC, 1000)
+
+	// Deterministic weighted selection distributes proportionally across 10,000 steps.
+	var wa: I64 = 0
+	var wb: I64 = 0
+	var wc: I64 = 0
+	i = 0
+	for i < 10000 {
+		match SelectWeightedIndex(insts.AsSlice(), i) {
+			.Ok(idx) => {
+				if idx == 0 {
+					wa += 1
+				} else if idx == 1 {
+					wb += 1
+				} else if idx == 2 {
+					wc += 1
+				} else {
+					t.Fail("selected unhealthy instance in weighted selector")
+				}
+			}
+			.Err(e) => t.Fail("unexpected error: " + e.ToString())
+		}
+		i += 1
+	}
+	t.Equal(wa + wb + wc, 10000)
+	t.Assert(wa > 7000 && wa < 7300)
+	t.Assert(wb > 1300 && wb < 1550)
+	t.Assert(wc > 1300 && wc < 1550)
+
+	// All unhealthy -> NotFound.
+	let dead: List[ServiceInstance] = [ServiceInstance{ ip: "d"; port: 1; healthy: false }]
+	match SelectWeightedInstance(dead.AsSlice(), 0) {
+		.Ok(_) => t.Fail("expected NotFound")
+		.Err(e) => t.Equal(e.kind.ToString(), "NotFound")
+	}
+}

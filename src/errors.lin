@@ -1,0 +1,119 @@
+//! Structured error model shared by the Nacos v2 and Consul HTTP clients.
+
+/// Classification of failures returned by `nacos` APIs.
+pub enum RegistryErrorKind {
+	/// Client configuration is invalid (e.g., non-http(s) `baseUrl`, non-positive limit).
+	InvalidConfig
+	/// A namespace, group, dataId, serviceName, key, or instance field failed validation.
+	InvalidName
+	/// An HTTP status error returned by the server.
+	Http
+	/// Authentication or authorization failure (HTTP 401/403 or invalid login token).
+	Auth
+	/// Requested configuration, KV entry, or healthy service instance was not found.
+	NotFound
+	/// Server response payload could not be parsed strictly.
+	Parse
+	/// Payload size, instance count, or input length exceeded configured `RegistryLimits`.
+	LimitExceeded
+	/// A request or long-polling operation timed out.
+	Timeout
+	/// Underlying network, TLS, or transport failure.
+	Io
+}
+
+def RegistryErrorKind: ToString {
+	/// Returns the canonical variant name.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "InvalidConfig"
+			.InvalidName => "InvalidName"
+			.Http => "Http"
+			.Auth => "Auth"
+			.NotFound => "NotFound"
+			.Parse => "Parse"
+			.LimitExceeded => "LimitExceeded"
+			.Timeout => "Timeout"
+			.Io => "Io"
+		}
+	}
+}
+
+/// Structured error carrying a machine-matchable `kind`, human-readable `message`,
+/// and optional HTTP `status` code (`0` when not HTTP-originated).
+pub struct RegistryError {
+	pub kind: RegistryErrorKind
+	pub message: String
+	pub status: I64 = 0
+}
+
+def RegistryError {
+	/// Creates an error with explicit `kind` and `message`.
+	pub fun New(kind: RegistryErrorKind, message: String) -> RegistryError {
+		RegistryError{ kind: kind; message: message; status: 0 }
+	}
+
+	/// Creates an HTTP-originated error capturing the status code.
+	pub fun WithStatus(kind: RegistryErrorKind, status: I64, message: String) -> RegistryError {
+		RegistryError{ kind: kind; message: message; status: status }
+	}
+
+	/// Creates an `.InvalidConfig` error.
+	pub fun InvalidConfig(message: String) -> RegistryError {
+		RegistryError.New(.InvalidConfig, message)
+	}
+
+	/// Creates an `.InvalidName` error.
+	pub fun InvalidName(message: String) -> RegistryError {
+		RegistryError.New(.InvalidName, message)
+	}
+
+	/// Creates an `.Http` error.
+	pub fun Http(status: I64, message: String) -> RegistryError {
+		RegistryError.WithStatus(.Http, status, message)
+	}
+
+	/// Creates an `.Auth` error.
+	pub fun Auth(status: I64, message: String) -> RegistryError {
+		RegistryError.WithStatus(.Auth, status, message)
+	}
+
+	/// Creates a `.NotFound` error.
+	pub fun NotFound(message: String) -> RegistryError {
+		RegistryError.WithStatus(.NotFound, 404, message)
+	}
+
+	/// Creates a `.Parse` error.
+	pub fun Parse(message: String) -> RegistryError {
+		RegistryError.New(.Parse, message)
+	}
+
+	/// Creates a `.LimitExceeded` error.
+	pub fun LimitExceeded(message: String) -> RegistryError {
+		RegistryError.New(.LimitExceeded, message)
+	}
+
+	/// Creates a `.Timeout` error.
+	pub fun Timeout(message: String) -> RegistryError {
+		RegistryError.New(.Timeout, message)
+	}
+
+	/// Creates an `.Io` error.
+	pub fun Io(message: String) -> RegistryError {
+		RegistryError.New(.Io, message)
+	}
+
+	/// Returns the structured error kind.
+	pub fun Kind(self) -> RegistryErrorKind {
+		self.kind
+	}
+}
+
+def RegistryError: ToString {
+	/// Formats as `"nacos: <Kind>: <message>"` (or with HTTP status when present).
+	pub fun ToString(self) -> String {
+		let head = if self.status > 0 { "nacos: " + self.kind.ToString() + "(" + self.status.ToString() + ")" } else { "nacos: " + self.kind.ToString() }
+		if self.message.Len() == 0 { return head }
+		head + ": " + self.message
+	}
+}

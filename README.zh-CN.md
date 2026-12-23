@@ -1,0 +1,131 @@
+# nacos
+
+纯 Lin 实现的 **Nacos v2 HTTP OpenAPI** 与 **Consul HTTP API v1** 客户端，基于 [`grove`](https://github.com/lin-community/grove) 与 [`resilience`](https://github.com/lin-community/resilience) 构建。
+
+- Lin 官方仓库：<https://github.com/linlang-dev/lin>
+- 开源协议：Apache-2.0
+- 最低兼容版本：`Lin >= 0.20.0`（已在 `0.20.2` 验证）
+
+## 功能特性
+
+- **Nacos v2 OpenAPI（`NacosClient`）**：
+  - 配置中心：`GetConfig`、`PublishConfig`、`RemoveConfig`，以及基于 MD5 的长轮询 `WatchConfigOnce`
+  - 服务发现：`RegisterInstance`、`DeregisterInstance`、`Heartbeat`、`ListHealthyInstances` 以及加权轮询挑选 `SelectHealthyInstance`
+  - 可选 `/nacos/v1/auth/login` 鉴权令牌缓存，遇到 HTTP 401/403 自动刷新一次
+- **Consul HTTP API v1（`ConsulClient`）**：
+  - KV 存储：`KvGet`、`KvPut`、`KvDelete`（解码 Base64 前先校验字节预算）
+  - 服务发现：`RegisterService`、`DeregisterService`、`HealthyServices`
+  - 可选 `X-Consul-Token` ACL 请求头
+- **Sans-IO 纯核心（无 `HAS_NET` 目标亦可编译）**：
+  - 零 `unsafe` 纯 Lin RFC 1321 MD5（`Md5Hasher`、`Md5Digest`、`Md5Hex`、`Md5TextHex`）
+  - 严格 JSON 编解码器（`ParseNacosInstances`、`ParseNacosConfigResponse`、`ParseConsulKvValue`、`ParseConsulServices`），分配前强制校验 `RegistryLimits`
+  - 确定性加权与平滑加权轮询（`SelectWeightedInstance`、`SelectSmoothWeightedInstance`）
+- **安全与弹性**：
+  - `baseUrl` 仅允许 `http://` 与 `https://`（拒绝内嵌账号密码、查询串、片段、空白字符及 `..`）
+  - `namespace` / `group` / `dataId` / `serviceName` / `serviceId` 严拒 `/`、`\`、`..`、`?`、`#`、CR/LF/NUL 与控制字符
+  - Consul KV Key 拒绝首尾 `/`、空段、`.`/`..`、`\`、`?`、`#` 与 CR/LF/NUL
+  - 网络错误、超时及 `429`/`500`/`502`/`503`/`504` 通过 `resilience.RetryPolicy` 执行退避重试
+
+## 安装
+
+```toml
+[dependencies]
+"lin-community/nacos" = ">=0.1.0"
+```
+
+## 快速开始
+
+### Nacos v2
+
+```lin
+import nacos
+
+fun ExampleNacos() {
+	let client = match nacos.NacosClient.New(nacos.NacosConfig{
+		baseUrl: "http://127.0.0.1:8848"
+		namespace: "public"
+		group: "DEFAULT_GROUP"
+	}) {
+		.Ok(c) => c
+		.Err(e) => panic(e.ToString())
+	}
+
+	_ = client.PublishConfig("app.yaml", "DEFAULT_GROUP", "port: 8080\n")
+	if let .Ok(cfg) = client.GetConfig("app.yaml", "DEFAULT_GROUP") {
+		let md5 = nacos.Md5TextHex(cfg)
+		_ = client.WatchConfigOnce("app.yaml", "DEFAULT_GROUP", md5, 10000)
+	}
+
+	let inst = nacos.ServiceInstance{
+		ip: "10.0.0.12"
+		port: 8080
+		weight: 2.0
+		healthy: true
+		metadata: ["env": "prod"]
+	}
+	_ = client.RegisterInstance("orders", inst)
+	_ = client.SelectHealthyInstance("orders")
+	client.Close()
+}
+```
+
+### Consul HTTP API v1
+
+```lin
+import nacos
+
+fun ExampleConsul() {
+	let client = match nacos.ConsulClient.New(nacos.ConsulConfig{
+		baseUrl: "http://127.0.0.1:8500"
+		token: "your-acl-token"
+	}) {
+		.Ok(c) => c
+		.Err(e) => panic(e.ToString())
+	}
+
+	_ = client.KvPut("service/orders/timeout", "5000")
+	_ = client.KvGet("service/orders/timeout")
+	_ = client.RegisterService("orders-1", "orders", nacos.ServiceInstance{
+		ip: "10.0.0.12"
+		port: 8080
+		weight: 1.0
+	})
+	_ = client.HealthyServices("orders")
+	client.Close()
+}
+```
+
+## 错误处理
+
+所有可能失败的公开函数均返回 `RegistryError`，包含 `kind: RegistryErrorKind`（`InvalidConfig`、`InvalidName`、`Http`、`Auth`、`NotFound`、`Parse`、`LimitExceeded`、`Timeout`、`Io`）、`message: String` 与可选 HTTP 状态码 `status: I64`。
+
+## 已知限制（Known Limitations）
+
+- 实现 Nacos **HTTP v2 OpenAPI** 子集（以及用于 HTTP 长轮询/心跳/登录的 `/v1/auth/login`、`/v1/cs/configs/listener`、`/v1/ns/instance/beat` 兼容端点），暂不含 Nacos gRPC 双向推送流。
+- Consul 支持 KV（`Get`/`Put`/`Delete`）及服务注册与健康检查查询，暂不含 blocking query 长监听与 session 锁。
+- 不含内置服务端与 Raft 共识。
+- 零 `unsafe`、零 FFI；网络客户端需要 `BuildTarget.HAS_NET`。
+
+## 性能基线（Performance Baselines）
+
+在 `Lin 0.20.2` 下使用 `lin bench . --samples 5 --time 200ms` 实测：
+
+| 基准用例 | 中位数耗时 | B/op | allocs/op | 说明 |
+| :--- | ---: | ---: | ---: | :--- |
+| `BenchMd5ConfigDigest` | 568.3 us | 0 B | 0 | ~3.9 KiB YAML 配置摘要 |
+| `BenchSelectWeightedInstance` | 3.5 us | 0 B | 0 | 32 个混合权重实例挑选 |
+| `BenchParseNacosInstances` | 3.2 ms | 78.5 KB | 473 | 32–33 个 Nacos v2 JSON 实例解析 |
+| `BenchParseConsulServices` | 3.6 ms | 178.6 KB | 1047 | 32–33 个 Consul 健康服务条目解析 |
+
+_以上为宿主机并行负载下的终版代码实测值（`aarch64-macos`）；低负载首次实测为 `227.0 us` / `1.7 us` / `726.3 us` / `1.4 ms`。_
+
+## 本地校验命令
+
+```bash
+lin fetch .
+lin fmt --check .
+lin check --deny-warnings .
+lin test --no-cache -v .
+lin test --no-cache --race -v .
+lin bench . --samples 5 --time 200ms
+```

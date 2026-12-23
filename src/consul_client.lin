@@ -1,0 +1,134 @@
+//! Pure-Lin Consul HTTP API v1 client (`ConsulClient`).
+//!
+//! Wraps `grove.http` with `resilience.RetryPolicy` backoff retries, optional
+//! `X-Consul-Token` ACL auth, strict key/service validation, and bounded parsing.
+
+@file:When(BuildTarget.HAS_NET)
+
+import grove.http as ghttp
+
+/// Pure-Lin client for Consul HTTP API v1 (KV store + agent registration + health discovery).
+pub struct ConsulClient {
+	cfg: ConsulConfig
+	baseUrl: String
+	http: ghttp.Client
+}
+
+def ConsulClient {
+	/// Validates `cfg` and constructs a `ConsulClient`.
+	pub fun New(cfg: ConsulConfig) -> ConsulClient ! RegistryError {
+		let baseUrl = try ValidateBaseUrl(cfg.baseUrl)
+		try cfg.limits.Validate()
+		match cfg.retry.Validate() {
+			.Ok(_) => .()
+			.Err(e) => return .Err(RegistryError.InvalidConfig(e.ToString()))
+		}
+		try ValidateHeaderToken("token", cfg.token)
+		let http = try NewHttpClient(cfg.limits)
+		.Ok(ConsulClient{ cfg: cfg; baseUrl: baseUrl; http: http })
+	}
+
+	/// Releases idle pooled HTTP connections held by this client.
+	pub fun Close(self) {
+		self.http.CloseIdleConnections()
+	}
+
+	fun AuthHeaders(self) -> List[struct(String, String)] {
+		let headers: List[struct(String, String)] = []
+		if self.cfg.token.Len() > 0 {
+			headers.Push(.("X-Consul-Token", self.cfg.token))
+		}
+		headers
+	}
+
+	/// Reads a KV entry from `GET /v1/kv/<key>`, returning `.Ok(.None)` on HTTP 404 or null value.
+	pub fun KvGet(self, key: String) -> ?String ! RegistryError {
+		try ValidateConsulKey(key)
+		let url = self.baseUrl + "/v1/kv/" + EncodeConsulKvPath(key)
+		let resp = try SendWithRetry(self.http, self.cfg.retry, "GET", url, "", "", self.AuthHeaders(), self.cfg.limits.timeoutMs)
+		if resp.status == 404 { return .Ok(.None) }
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "consul auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "consul KvGet failed with status " + resp.status.ToString()))
+		}
+		ParseConsulKvValue(resp.Text(), self.cfg.limits)
+	}
+
+	/// Writes a KV entry via `PUT /v1/kv/<key>`.
+	pub fun KvPut(self, key: String, val: String) -> Bool ! RegistryError {
+		try ValidateConsulKey(key)
+		try CheckConfigBudget(val.Len(), self.cfg.limits)
+		let url = self.baseUrl + "/v1/kv/" + EncodeConsulKvPath(key)
+		let resp = try SendWithRetry(self.http, self.cfg.retry, "PUT", url, "application/octet-stream", val, self.AuthHeaders(), self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "consul auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "consul KvPut failed with status " + resp.status.ToString()))
+		}
+		let t = resp.Text().Trim()
+		.Ok(t.Len() == 0 || t == "true")
+	}
+
+	/// Deletes a KV entry via `DELETE /v1/kv/<key>`.
+	pub fun KvDelete(self, key: String) -> Bool ! RegistryError {
+		try ValidateConsulKey(key)
+		let url = self.baseUrl + "/v1/kv/" + EncodeConsulKvPath(key)
+		let resp = try SendWithRetry(self.http, self.cfg.retry, "DELETE", url, "", "", self.AuthHeaders(), self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "consul auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "consul KvDelete failed with status " + resp.status.ToString()))
+		}
+		let t = resp.Text().Trim()
+		.Ok(t.Len() == 0 || t == "true")
+	}
+
+	/// Registers a service instance via `PUT /v1/agent/service/register`.
+	pub fun RegisterService(self, id: String, name: String, inst: ServiceInstance) -> Bool ! RegistryError {
+		try ValidateIdentifier("serviceId", id, false)
+		try ValidateIdentifier("serviceName", name, false)
+		try ValidateInstance(inst)
+		let payload = EncodeConsulServicePayload(id, name, inst)
+		let url = self.baseUrl + "/v1/agent/service/register"
+		let resp = try SendWithRetry(self.http, self.cfg.retry, "PUT", url, "application/json", payload, self.AuthHeaders(), self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "consul auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "consul RegisterService failed with status " + resp.status.ToString()))
+		}
+		.Ok(true)
+	}
+
+	/// Deregisters a service instance via `PUT /v1/agent/service/deregister/<id>`.
+	pub fun DeregisterService(self, id: String) -> Bool ! RegistryError {
+		try ValidateIdentifier("serviceId", id, false)
+		let url = self.baseUrl + "/v1/agent/service/deregister/" + UrlEncodeQuery(id)
+		let resp = try SendWithRetry(self.http, self.cfg.retry, "PUT", url, "", "", self.AuthHeaders(), self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "consul auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "consul DeregisterService failed with status " + resp.status.ToString()))
+		}
+		.Ok(true)
+	}
+
+	/// Lists passing (healthy) instances for `name` via `GET /v1/health/service/<name>?passing=true`.
+	pub fun HealthyServices(self, name: String) -> List[ServiceInstance] ! RegistryError {
+		try ValidateIdentifier("serviceName", name, false)
+		let url = self.baseUrl + "/v1/health/service/" + UrlEncodeQuery(name) + "?passing=true"
+		let resp = try SendWithRetry(self.http, self.cfg.retry, "GET", url, "", "", self.AuthHeaders(), self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "consul auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "consul HealthyServices failed with status " + resp.status.ToString()))
+		}
+		ParseConsulServices(resp.Text(), self.cfg.limits)
+	}
+}

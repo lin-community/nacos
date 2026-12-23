@@ -1,0 +1,424 @@
+//! Sans-IO JSON and form codecs for Nacos v2 OpenAPI and Consul HTTP API v1.
+//!
+//! Every parser enforces `RegistryLimits` before building output lists or
+//! decoding large base64 payloads, preventing OOM amplification on untrusted replies.
+
+import std.encoding
+import std.json
+import std.strings
+
+const MAX_JSON_DEPTH: I64 = 64
+
+/// Parses JSON strictly (no duplicate object keys, bounded depth).
+fun ParseJsonStrict(src: String) -> json.JsonValue ! RegistryError {
+	let opts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: MAX_JSON_DEPTH }
+	match json.JsonValue.ParseWith(src, opts) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(RegistryError.Parse("invalid JSON: " + e.ToString()))
+	}
+}
+
+/// Checks whether a byte length fits within `limits.maxConfigBytes`.
+pub fun CheckConfigBudget(byteLen: I64, limits: RegistryLimits) -> Unit ! RegistryError {
+	if byteLen > limits.maxConfigBytes {
+		return .Err(RegistryError.LimitExceeded("config payload exceeds maxConfigBytes (" + limits.maxConfigBytes.ToString() + ")"))
+	}
+	.Ok(.())
+}
+
+/// Encodes `(key, value)` pairs as `application/x-www-form-urlencoded` body text.
+pub fun EncodeFormBody(pairs: List[struct(String, String)]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < pairs.Len() {
+		if i > 0 {
+			sb.AppendByte(b'&')
+		}
+		sb.Append(UrlEncodeQuery(pairs[i].0))
+		sb.AppendByte(b'=')
+		sb.Append(UrlEncodeQuery(pairs[i].1))
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Encodes a JSON string map (`{"k":"v",...}`) safely using `json.EscapeString`.
+pub fun EncodeStringMapJson(m: Map[String, String]) -> String {
+	let keys = m.Keys()
+	keys.Sort()
+	let sb = StringBuilder.New()
+	sb.AppendByte(b'{')
+	var i: I64 = 0
+	for i < keys.Len() {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		let k = keys[i]
+		sb.Append(json.EscapeString(k))
+		sb.AppendByte(b':')
+		let v = match m.Get(k) {
+			.Some(s) => s
+			.None => ""
+		}
+		sb.Append(json.EscapeString(v))
+		i += 1
+	}
+	sb.AppendByte(b'}')
+	sb.Build()
+}
+
+/// Encodes Nacos `Listening-Configs` value (`dataId\x02group\x02md5[\x02tenant]\x01`).
+pub fun EncodeNacosWatchListening(dataId: String, group: String, contentMd5: String, namespace: String) -> String {
+	let sb = StringBuilder.New()
+	sb.Append(dataId)
+	sb.AppendByte(0x02u8)
+	sb.Append(group)
+	sb.AppendByte(0x02u8)
+	sb.Append(contentMd5)
+	if namespace.Len() > 0 && namespace != "public" {
+		sb.AppendByte(0x02u8)
+		sb.Append(namespace)
+	}
+	sb.AppendByte(0x01u8)
+	sb.Build()
+}
+
+/// Returns `true` when a Nacos `/v1/cs/configs/listener` response reports `(dataId, group)` changed.
+///
+/// Nacos returns URL-encoded or raw `dataId\x02group[\x02tenant]\x01` entries separated by `\x01`.
+pub fun ParseNacosWatchResponse(rawBody: String, dataId: String, group: String) -> Bool {
+	let trimmed = rawBody.Trim()
+	if trimmed.Len() == 0 { return false }
+	let decoded = match encoding.UrlDecode(trimmed) {
+		.Ok(bs) => String.FromBytes(bs.AsSlice())
+		.Err(_) => trimmed
+	}
+	let records = decoded.Split("\x01")
+	var i: I64 = 0
+	for i < records.Len() {
+		let rec = records[i].Trim()
+		if rec.Len() > 0 {
+			let parts = rec.Split("\x02")
+			if parts.Len() >= 2 && parts[0] == dataId && parts[1] == group { return true }
+		}
+		i += 1
+	}
+	false
+}
+
+/// Parses a Nacos v2 config GET envelope (`{"code":0,"data":"..."}`), enforcing `maxConfigBytes`.
+///
+/// Code `20004` maps to `.NotFound`; non-zero codes map to `.Http`.
+pub fun ParseNacosConfigResponse(rawBody: String, limits: RegistryLimits) -> String ! RegistryError {
+	try CheckConfigBudget(rawBody.Len(), limits)
+	let root = try ParseJsonStrict(rawBody)
+	let code = root.GetInt("code") ?? -1
+	if code == 20004 {
+		return .Err(RegistryError.NotFound("nacos config not found"))
+	}
+	if code != 0 {
+		let msg = root.GetStr("message") ?? "nacos config error"
+		return .Err(RegistryError.Http(500, msg))
+	}
+	match root.Get("data") {
+		.Some(v) => {
+			match v.AsStr() {
+				.Some(s) => {
+					try CheckConfigBudget(s.Len(), limits)
+					.Ok(s)
+				}
+				.None => {
+					if v.IsNull() {
+						.Err(RegistryError.NotFound("nacos config not found"))
+					} else {
+						.Err(RegistryError.Parse("nacos config data field is not a string"))
+					}
+				}
+			}
+		}
+		.None => .Err(RegistryError.NotFound("nacos config not found"))
+	}
+}
+
+/// Parses a Nacos v2 boolean response envelope (`{"code":0,"data":true}`) or raw `"true"`/`"ok"`.
+pub fun ParseNacosBoolResponse(rawBody: String) -> Bool ! RegistryError {
+	let trimmed = rawBody.Trim()
+	if trimmed == "true" || trimmed == "ok" { return .Ok(true) }
+	if trimmed == "false" { return .Ok(false) }
+	let root = try ParseJsonStrict(trimmed)
+	let code = root.GetInt("code") ?? -1
+	if code != 0 {
+		let msg = root.GetStr("message") ?? "nacos request failed"
+		return .Err(RegistryError.Http(500, msg))
+	}
+	match root.Get("data") {
+		.Some(v) => {
+			match v.AsBool() {
+				.Some(b) => .Ok(b)
+				.None => {
+					match v.AsStr() {
+						.Some(s) => .Ok(s == "ok" || s == "true")
+						.None => .Ok(true)
+					}
+				}
+			}
+		}
+		.None => .Ok(true)
+	}
+}
+
+/// Parses a Nacos auth login reply (`{"accessToken":"..."}`).
+pub fun ParseNacosLoginToken(rawBody: String) -> String ! RegistryError {
+	let root = try ParseJsonStrict(rawBody)
+	match root.GetStr("accessToken") {
+		.Some(tok) => {
+			if tok.Len() == 0 {
+				return .Err(RegistryError.Auth(401, "empty accessToken in login response"))
+			}
+			.Ok(tok)
+		}
+		.None => .Err(RegistryError.Auth(401, "missing accessToken in login response"))
+	}
+}
+
+fun ReadJsonMetadata(obj: json.JsonValue, key: String) -> Map[String, String] {
+	let meta: Map[String, String] = [:]
+	if let .Some(mobj) = obj.GetObj(key) {
+		let keys = mobj.Keys()
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			if let .Some(val) = mobj.Get(k) {
+				if let .Some(s) = val.AsStr() {
+					meta.Set(k, s)
+				} else {
+					meta.Set(k, val.Stringify())
+				}
+			}
+			i += 1
+		}
+	}
+	meta
+}
+
+fun ReadJsonWeight(obj: json.JsonValue, key: String) -> F64 {
+	match obj.Get(key) {
+		.Some(v) => {
+			match v.AsFloat() {
+				.Some(f) => f
+				.None => {
+					match v.AsInt() {
+						.Some(n) => n as F64
+						.None => 1.0
+					}
+				}
+			}
+		}
+		.None => 1.0
+	}
+}
+
+/// Parses a Nacos v2 (`{"code":0,"data":{"hosts":[...]}}`) or v1 (`{"hosts":[...]}`)
+/// instance list JSON payload, enforcing `limits.maxInstances` before materializing all items.
+pub fun ParseNacosInstances(jsonText: String, limits: RegistryLimits) -> List[ServiceInstance] ! RegistryError {
+	let root = try ParseJsonStrict(jsonText)
+	let hostsVal = match root.Get("code") {
+		.Some(_) => {
+			let code = root.GetInt("code") ?? -1
+			if code != 0 {
+				let msg = root.GetStr("message") ?? "nacos instance list error"
+				return .Err(RegistryError.Http(500, msg))
+			}
+			match root.Get("data") {
+				.Some(d) => {
+					match d.GetArr("hosts") {
+						.Some(arr) => arr
+						.None => {
+							match d.AsArr() {
+								.Some(arr2) => arr2
+								.None => return .Ok([])
+							}
+						}
+					}
+				}
+				.None => return .Ok([])
+			}
+		}
+		.None => {
+			match root.GetArr("hosts") {
+				.Some(arr) => arr
+				.None => return .Err(RegistryError.Parse("nacos response missing hosts array"))
+			}
+		}
+	}
+	if hostsVal.Len() > limits.maxInstances {
+		return .Err(RegistryError.LimitExceeded("instance count exceeds maxInstances (" + limits.maxInstances.ToString() + ")"))
+	}
+	let out = List[ServiceInstance].WithCapacity(hostsVal.Len())
+	var i: I64 = 0
+	for i < hostsVal.Len() {
+		let h = hostsVal[i]
+		let ip = match h.GetStr("ip") {
+			.Some(s) => s
+			.None => return .Err(RegistryError.Parse("nacos instance missing ip"))
+		}
+		let port = match h.GetInt("port") {
+			.Some(p) => p
+			.None => return .Err(RegistryError.Parse("nacos instance missing port"))
+		}
+		if port < 1 || port > 65535 {
+			return .Err(RegistryError.Parse("nacos instance has invalid port"))
+		}
+		let weight = ReadJsonWeight(h, "weight")
+		let healthy = h.GetBool("healthy") ?? true
+		let enabled = h.GetBool("enabled") ?? true
+		let meta = ReadJsonMetadata(h, "metadata")
+		out.Push(ServiceInstance{
+			ip: ip
+			port: port
+			weight: weight
+			healthy: healthy && enabled
+			metadata: meta
+		})
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Encodes the JSON `beat` payload used by Nacos `/nacos/v1/ns/instance/beat`.
+pub fun EncodeNacosBeat(serviceName: String, group: String, inst: ServiceInstance) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("{\"serviceName\":")
+	sb.Append(json.EscapeString(group + "@@" + serviceName))
+	sb.Append(",\"ip\":")
+	sb.Append(json.EscapeString(inst.ip))
+	sb.Append(",\"port\":")
+	sb.AppendI64(inst.port)
+	sb.Append(",\"weight\":")
+	sb.Append(inst.weight.ToString())
+	sb.Append(",\"metadata\":")
+	sb.Append(EncodeStringMapJson(inst.metadata))
+	sb.AppendByte(b'}')
+	sb.Build()
+}
+
+/// Parses a Consul `/v1/kv/<key>` JSON response array, base64-decoding `"Value"`.
+///
+/// Checks estimated decoded byte size against `limits.maxConfigBytes` BEFORE decoding.
+pub fun ParseConsulKvValue(jsonText: String, limits: RegistryLimits) -> ?String ! RegistryError {
+	let root = try ParseJsonStrict(jsonText)
+	let arr = match root.AsArr() {
+		.Some(a) => a
+		.None => return .Err(RegistryError.Parse("consul KV response must be a JSON array"))
+	}
+	if arr.Len() == 0 { return .Ok(.None) }
+	let first = arr[0]
+	match first.Get("Value") {
+		.Some(v) => {
+			if v.IsNull() { return .Ok(.None) }
+			let b64 = match v.AsStr() {
+				.Some(s) => s
+				.None => return .Err(RegistryError.Parse("consul KV Value field must be string or null"))
+			}
+			// Pre-decode budget check: base64 encodes 3 bytes per 4 chars.
+			if b64.Len() > (limits.maxConfigBytes / 3 + 1) * 4 {
+				return .Err(RegistryError.LimitExceeded("consul KV payload exceeds maxConfigBytes"))
+			}
+			let decoded = match encoding.Base64Decode(b64) {
+				.Ok(bs) => bs
+				.Err(e) => return .Err(RegistryError.Parse("invalid base64 in consul KV Value: " + e.ToString()))
+			}
+			try CheckConfigBudget(decoded.Len(), limits)
+			.Ok(.Some(String.FromBytes(decoded.AsSlice())))
+		}
+		.None => .Ok(.None)
+	}
+}
+
+/// Encodes the JSON registration body for Consul `PUT /v1/agent/service/register`.
+pub fun EncodeConsulServicePayload(id: String, name: String, inst: ServiceInstance) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("{\"ID\":")
+	sb.Append(json.EscapeString(id))
+	sb.Append(",\"Name\":")
+	sb.Append(json.EscapeString(name))
+	sb.Append(",\"Address\":")
+	sb.Append(json.EscapeString(inst.ip))
+	sb.Append(",\"Port\":")
+	sb.AppendI64(inst.port)
+	sb.Append(",\"Meta\":")
+	sb.Append(EncodeStringMapJson(inst.metadata))
+	if inst.weight >= 1.0 {
+		let w = inst.weight as I64
+		sb.Append(",\"Weights\":{\"Passing\":")
+		sb.AppendI64(w)
+		sb.Append(",\"Warning\":1}")
+	}
+	sb.AppendByte(b'}')
+	sb.Build()
+}
+
+/// Parses a Consul `/v1/health/service/<name>?passing=true` JSON response array.
+///
+/// Enforces `limits.maxInstances` before allocating the output list.
+pub fun ParseConsulServices(jsonText: String, limits: RegistryLimits) -> List[ServiceInstance] ! RegistryError {
+	let root = try ParseJsonStrict(jsonText)
+	let arr = match root.AsArr() {
+		.Some(a) => a
+		.None => return .Err(RegistryError.Parse("consul health response must be a JSON array"))
+	}
+	if arr.Len() > limits.maxInstances {
+		return .Err(RegistryError.LimitExceeded("instance count exceeds maxInstances (" + limits.maxInstances.ToString() + ")"))
+	}
+	let out = List[ServiceInstance].WithCapacity(arr.Len())
+	var i: I64 = 0
+	for i < arr.Len() {
+		let entry = arr[i]
+		let svc = match entry.Get("Service") {
+			.Some(s) => s
+			.None => return .Err(RegistryError.Parse("consul health entry missing Service object"))
+		}
+		var ip = svc.GetStr("Address") ?? ""
+		if ip.Len() == 0 {
+			if let .Some(node) = entry.Get("Node") {
+				ip = node.GetStr("Address") ?? ""
+			}
+		}
+		if ip.Len() == 0 {
+			return .Err(RegistryError.Parse("consul service missing Address"))
+		}
+		let port = match svc.GetInt("Port") {
+			.Some(p) => p
+			.None => return .Err(RegistryError.Parse("consul service missing Port"))
+		}
+		if port < 1 || port > 65535 {
+			return .Err(RegistryError.Parse("consul service has invalid Port"))
+		}
+		var weight: F64 = 1.0
+		if let .Some(weights) = svc.Get("Weights") {
+			weight = ReadJsonWeight(weights, "Passing")
+		}
+		var healthy = true
+		if let .Some(checks) = entry.GetArr("Checks") {
+			var ci: I64 = 0
+			for ci < checks.Len() {
+				let st = checks[ci].GetStr("Status") ?? "passing"
+				if st != "passing" {
+					healthy = false
+					break
+				}
+				ci += 1
+			}
+		}
+		let meta = ReadJsonMetadata(svc, "Meta")
+		out.Push(ServiceInstance{
+			ip: ip
+			port: port
+			weight: weight
+			healthy: healthy
+			metadata: meta
+		})
+		i += 1
+	}
+	.Ok(out)
+}

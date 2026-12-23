@@ -1,0 +1,238 @@
+//! Input validation and URL encoding helpers for Nacos and Consul clients.
+//!
+//! Enforces strict scheme checks (`http://` / `https://` only) and blocks path
+//! traversal (`..`, `/`, `\`), CR/LF/NUL, and ASCII control characters in all
+//! identifier fields before any request URL or body is built.
+
+import std.encoding
+import std.strings
+
+/// Returns `true` when `s` contains CR, LF, NUL, or any ASCII control byte (`< 0x20` or `0x7f`).
+@NoGC
+pub fun HasControlOrNul(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < 0x20u8 || b == 0x7fu8 { return true }
+		i += 1
+	}
+	false
+}
+
+/// Returns `true` when `s` contains CR, LF, NUL, or ASCII whitespace.
+@NoGC
+fun HasWhitespaceOrControl(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7fu8 { return true }
+		i += 1
+	}
+	false
+}
+
+/// Validates and normalizes `baseUrl` (strips trailing `/`).
+///
+/// Only `http://` and `https://` URLs with a non-empty host are accepted.
+/// Whitespace, control bytes, query strings, fragments, and embedded credentials
+/// are rejected to prevent URL confusion and header injection.
+pub fun ValidateBaseUrl(rawUrl: String) -> String ! RegistryError {
+	if rawUrl.Len() == 0 {
+		return .Err(RegistryError.InvalidConfig("baseUrl must not be empty"))
+	}
+	if HasWhitespaceOrControl(rawUrl) {
+		return .Err(RegistryError.InvalidConfig("baseUrl contains whitespace or control characters"))
+	}
+	let isHttp = rawUrl.StartsWith("http://")
+	let isHttps = rawUrl.StartsWith("https://")
+	if !isHttp && !isHttps {
+		return .Err(RegistryError.InvalidConfig("baseUrl must start with http:// or https://"))
+	}
+	let schemeEnd: I64 = if isHttps { 8 } else { 7 }
+	if rawUrl.Contains("?") || rawUrl.Contains("#") {
+		return .Err(RegistryError.InvalidConfig("baseUrl must not contain query or fragment"))
+	}
+	if rawUrl.Contains("\\") {
+		return .Err(RegistryError.InvalidConfig("baseUrl must not contain backslash"))
+	}
+	// Strip trailing slashes.
+	var end = rawUrl.Len()
+	for end > schemeEnd && rawUrl.ByteAt(end - 1) == b'/' {
+		end -= 1
+	}
+	let trimmed = String.FromBytes(rawUrl.Bytes()[0..end])
+	if trimmed.Len() <= schemeEnd {
+		return .Err(RegistryError.InvalidConfig("baseUrl must include a host"))
+	}
+	let rest = String.FromBytes(trimmed.Bytes()[schemeEnd..trimmed.Len()])
+	let slashIdx = rest.IndexOf("/") ?? -1
+	let authority = if slashIdx >= 0 { String.FromBytes(rest.Bytes()[0..slashIdx]) } else { rest }
+	if authority.Len() == 0 {
+		return .Err(RegistryError.InvalidConfig("baseUrl must include a host"))
+	}
+	if authority.Contains("@") {
+		return .Err(RegistryError.InvalidConfig("baseUrl must not embed userinfo credentials"))
+	}
+	if authority.StartsWith(":") {
+		return .Err(RegistryError.InvalidConfig("baseUrl must include a host before port"))
+	}
+	// Reject path traversal segments in optional baseUrl path prefix.
+	if slashIdx >= 0 {
+		let pathPart = String.FromBytes(rest.Bytes()[slashIdx..rest.Len()])
+		if pathPart.Contains("..") {
+			return .Err(RegistryError.InvalidConfig("baseUrl path must not contain '..'"))
+		}
+	}
+	.Ok(trimmed)
+}
+
+/// Validates a Nacos/Consul identifier (`namespace`, `group`, `dataId`, `serviceName`, `serviceId`).
+///
+/// Rejects `/`, `\`, `..`, `?`, `#`, CR/LF/NUL, and ASCII control bytes.
+pub fun ValidateIdentifier(label: String, value: String, allowEmpty: Bool) -> Unit ! RegistryError {
+	if value.Len() == 0 {
+		if allowEmpty { return .Ok(.()) }
+		return .Err(RegistryError.InvalidName(label + " must not be empty"))
+	}
+	if value.Len() > 256 {
+		return .Err(RegistryError.InvalidName(label + " exceeds maximum length of 256 bytes"))
+	}
+	let n = value.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = value.ByteAt(i)
+		if b < 0x20u8 || b == 0x7fu8 {
+			return .Err(RegistryError.InvalidName(label + " contains control or NUL byte"))
+		}
+		if b == b'/' || b == b'\\' || b == b'?' || b == b'#' {
+			return .Err(RegistryError.InvalidName(label + " contains forbidden path/URL delimiter"))
+		}
+		if b == b'.' && i + 1 < n && value.ByteAt(i + 1) == b'.' {
+			return .Err(RegistryError.InvalidName(label + " must not contain '..'"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a Consul KV key.
+///
+/// Allows hierarchical `/` separators (e.g., `"service/db/host"`), while rejecting
+/// empty keys, leading `/`, empty `//` segments, `.` / `..` segments, `\`, `?`, `#`,
+/// CR/LF/NUL, and control characters.
+pub fun ValidateConsulKey(key: String) -> Unit ! RegistryError {
+	if key.Len() == 0 {
+		return .Err(RegistryError.InvalidName("consul key must not be empty"))
+	}
+	if key.Len() > 512 {
+		return .Err(RegistryError.InvalidName("consul key exceeds maximum length of 512 bytes"))
+	}
+	if key.ByteAt(0) == b'/' {
+		return .Err(RegistryError.InvalidName("consul key must not start with '/'"))
+	}
+	if key.ByteAt(key.Len() - 1) == b'/' {
+		return .Err(RegistryError.InvalidName("consul key must not end with '/'"))
+	}
+	let n = key.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = key.ByteAt(i)
+		if b < 0x20u8 || b == 0x7fu8 {
+			return .Err(RegistryError.InvalidName("consul key contains control or NUL byte"))
+		}
+		if b == b'\\' || b == b'?' || b == b'#' {
+			return .Err(RegistryError.InvalidName("consul key contains forbidden delimiter"))
+		}
+		i += 1
+	}
+	let parts = key.Split("/")
+	var pi: I64 = 0
+	for pi < parts.Len() {
+		let seg = parts[pi]
+		if seg.Len() == 0 || seg == "." || seg == ".." {
+			return .Err(RegistryError.InvalidName("consul key contains invalid path segment"))
+		}
+		pi += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a single header value (rejects CR/LF/NUL and control bytes).
+pub fun ValidateHeaderToken(label: String, value: String) -> Unit ! RegistryError {
+	if HasControlOrNul(value) {
+		return .Err(RegistryError.InvalidConfig(label + " contains control or NUL byte"))
+	}
+	.Ok(.())
+}
+
+/// Validates a `ServiceInstance` before registration or heartbeat.
+pub fun ValidateInstance(inst: ServiceInstance) -> Unit ! RegistryError {
+	if inst.ip.Len() == 0 {
+		return .Err(RegistryError.InvalidName("instance ip must not be empty"))
+	}
+	if HasWhitespaceOrControl(inst.ip) || inst.ip.Contains("/") || inst.ip.Contains("?") || inst.ip.Contains("#") {
+		return .Err(RegistryError.InvalidName("instance ip contains invalid characters"))
+	}
+	if inst.port < 1 || inst.port > 65535 {
+		return .Err(RegistryError.InvalidConfig("instance port must be in 1..65535"))
+	}
+	// NaN fails `!(w == w)`, Inf fails `w - w != 0.0`.
+	if !(inst.weight == inst.weight) || inst.weight < 0.0 || inst.weight > 1000000.0 {
+		return .Err(RegistryError.InvalidConfig("instance weight must be finite and in 0.0..1000000.0"))
+	}
+	let keys = inst.metadata.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		if HasControlOrNul(k) {
+			return .Err(RegistryError.InvalidName("instance metadata key contains control or NUL byte"))
+		}
+		if let .Some(v) = inst.metadata.Get(k) {
+			if HasControlOrNul(v) {
+				return .Err(RegistryError.InvalidName("instance metadata value contains control or NUL byte"))
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a Nacos `md5` parameter (must be empty or 32 hex digits).
+pub fun ValidateMd5Hex(md5: String) -> Unit ! RegistryError {
+	if md5.Len() == 0 { return .Ok(.()) }
+	if md5.Len() != 32 {
+		return .Err(RegistryError.InvalidName("lastMd5 must be empty or 32 hex characters"))
+	}
+	var i: I64 = 0
+	for i < 32 {
+		let b = md5.ByteAt(i)
+		let isHex = b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F'
+		if !isHex {
+			return .Err(RegistryError.InvalidName("lastMd5 contains non-hex character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// RFC 3986 percent-encodes a query component.
+pub fun UrlEncodeQuery(s: String) -> String {
+	encoding.UrlEncode(s.Bytes())
+}
+
+/// Percent-encodes each path segment of a validated Consul KV key, keeping `/` separators.
+pub fun EncodeConsulKvPath(key: String) -> String {
+	let parts = key.Split("/")
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < parts.Len() {
+		if i > 0 {
+			sb.AppendByte(b'/')
+		}
+		sb.Append(encoding.UrlEncode(parts[i].Bytes()))
+		i += 1
+	}
+	sb.Build()
+}

@@ -1,0 +1,413 @@
+//! Pure-Lin Nacos v2 HTTP OpenAPI client (`NacosClient`).
+//!
+//! Wraps `grove.http` with `resilience.RetryPolicy` backoff retries, optional
+//! `/nacos/v1/auth/login` token caching (protected by a `Channel[Bool]` mutex),
+//! strict input validation, and weighted healthy instance selection.
+
+@file:When(BuildTarget.HAS_NET)
+
+import grove.err as gerr
+import grove.http as ghttp
+import resilience
+import std.rand
+import std.time
+
+@When(BuildTarget.HAS_THREADS)
+fun SleepBackoffMs(ms: I64) {
+	if ms > 0 {
+		time.SleepMillis(ms)
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun SleepBackoffMs(ms: I64) {
+	if ms < 0 { return }
+}
+
+fun MapGroveError(e: gerr.GroveError) -> RegistryError {
+	match e.kind {
+		.Timeout => RegistryError.Timeout(e.ToString())
+		.InvalidInput => RegistryError.InvalidName(e.ToString())
+		.InvalidConfig => RegistryError.InvalidConfig(e.ToString())
+		.Parse => RegistryError.Parse(e.ToString())
+		_ => RegistryError.Io(e.ToString())
+	}
+}
+
+fun IsRetryableHttpStatus(status: I64) -> Bool {
+	status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+fun IsRetryableError(e: RegistryError) -> Bool {
+	match e.kind {
+		.Io => true
+		.Timeout => true
+		.Http => IsRetryableHttpStatus(e.status)
+		_ => false
+	}
+}
+
+fun NewHttpClient(limits: RegistryLimits) -> ghttp.Client ! RegistryError {
+	// Allow a small envelope overhead over maxConfigBytes for JSON wrapper fields.
+	let maxResp = limits.maxConfigBytes * 2 + 65536
+	var opts = ghttp.ClientOptions.Default()
+	opts.connectTimeoutMs = limits.timeoutMs
+	opts.ioTimeoutMs = limits.timeoutMs
+	opts.maxResponseBytes = maxResp
+	opts.followRedirects = false
+	opts.maxRetries = 0
+	match ghttp.Client.New(opts) {
+		.Ok(c) => .Ok(c)
+		.Err(e) => .Err(MapGroveError(e))
+	}
+}
+
+fun SendWithRetry(http: ghttp.Client, retry: resilience.RetryPolicy, method: String, url: String, contentType: String, bodyText: String, headers: List[struct(String, String)], timeoutMs: I64) -> ghttp.Response ! RegistryError {
+	var rng = rand.Rng.New()
+	let startMs = time.NowNanos() / 1_000_000
+	var attempt: I64 = 1
+	var lastErr = RegistryError.Io("no attempt executed")
+	for attempt <= retry.maxAttempts {
+		var req = http.Request(method, url)
+		var hi: I64 = 0
+		for hi < headers.Len() {
+			req = req.Header(headers[hi].0, headers[hi].1)
+			hi += 1
+		}
+		if timeoutMs > 0 {
+			req = req.TimeoutMs(timeoutMs)
+		}
+		if bodyText.Len() > 0 || method == "POST" || method == "PUT" {
+			if contentType == "application/json" {
+				req = req.JsonBody(bodyText)
+			} else if contentType == "application/x-www-form-urlencoded" {
+				let raw: List[U8] = []
+				if bodyText.Len() > 0 {
+					raw.AppendSlice(bodyText.Bytes())
+				}
+				req = req.BytesBody(contentType, raw)
+			} else if bodyText.Len() > 0 {
+				let raw: List[U8] = []
+				raw.AppendSlice(bodyText.Bytes())
+				req = req.BytesBody(contentType, raw)
+			}
+		}
+		match req.Send() {
+			.Ok(resp) => {
+				if !IsRetryableHttpStatus(resp.status) || attempt >= retry.maxAttempts {
+					return .Ok(resp)
+				}
+				lastErr = RegistryError.Http(resp.status, "transient HTTP status " + resp.status.ToString())
+			}
+			.Err(e) => {
+				let mapped = MapGroveError(e)
+				if !IsRetryableError(mapped) || attempt >= retry.maxAttempts {
+					return .Err(mapped)
+				}
+				lastErr = mapped
+			}
+		}
+		let elapsed = time.NowNanos() / 1_000_000 - startMs
+		match retry.NextDelayMsWithin(attempt, elapsed, var rng) {
+			.Some(delay) => {
+				SleepBackoffMs(delay)
+			}
+			.None => return .Err(lastErr)
+		}
+		attempt += 1
+	}
+	.Err(lastErr)
+}
+
+struct NacosMutableState {
+	lock: Channel[Bool]
+	accessToken: String
+	rrCursor: I64
+}
+
+fun NewNacosState() -> ^NacosMutableState {
+	let sem = Channel[Bool].New(1)
+	_ = sem.TrySend(true)
+	box NacosMutableState{ lock: sem; accessToken: ""; rrCursor: 0 }
+}
+
+fun LockNacosState(st: ^NacosMutableState) {
+	let sem = (*st).lock
+	_ = <-sem
+}
+
+fun UnlockNacosState(st: ^NacosMutableState) {
+	let sem = (*st).lock
+	_ = sem.TrySend(true)
+}
+
+/// Pure-Lin client for Nacos v2 HTTP OpenAPI (config center + naming/service discovery).
+pub struct NacosClient {
+	cfg: NacosConfig
+	baseUrl: String
+	http: ghttp.Client
+	state: ^NacosMutableState
+}
+
+def NacosClient {
+	/// Validates `cfg` and constructs a `NacosClient`.
+	pub fun New(cfg: NacosConfig) -> NacosClient ! RegistryError {
+		let baseUrl = try ValidateBaseUrl(cfg.baseUrl)
+		try cfg.limits.Validate()
+		match cfg.retry.Validate() {
+			.Ok(_) => .()
+			.Err(e) => return .Err(RegistryError.InvalidConfig(e.ToString()))
+		}
+		try ValidateIdentifier("namespace", cfg.namespace, true)
+		try ValidateIdentifier("group", cfg.group, false)
+		try ValidateHeaderToken("username", cfg.username)
+		try ValidateHeaderToken("password", cfg.password)
+		let http = try NewHttpClient(cfg.limits)
+		.Ok(NacosClient{
+			cfg: cfg
+			baseUrl: baseUrl
+			http: http
+			state: NewNacosState()
+		})
+	}
+
+	/// Releases idle pooled HTTP connections held by this client.
+	pub fun Close(self) {
+		self.http.CloseIdleConnections()
+	}
+
+	fun ResolveGroup(self, group: String) -> String ! RegistryError {
+		let g = if group.Len() == 0 { self.cfg.group } else { group }
+		try ValidateIdentifier("group", g, false)
+		.Ok(g)
+	}
+
+	fun CachedToken(self) -> String {
+		let st = self.state
+		LockNacosState(st)
+		defer {
+			UnlockNacosState(st)
+		}
+		(*st).accessToken
+	}
+
+	fun SetCachedToken(self, tok: String) {
+		let st = self.state
+		LockNacosState(st)
+		defer {
+			UnlockNacosState(st)
+		}
+		(*st).accessToken = tok
+	}
+
+	fun NextCursor(self) -> I64 {
+		let st = self.state
+		LockNacosState(st)
+		defer {
+			UnlockNacosState(st)
+		}
+		let c = (*st).rrCursor
+		(*st).rrCursor = c + 1
+		c
+	}
+
+	fun Login(self) -> String ! RegistryError {
+		let pairs: List[struct(String, String)] = [.("username", self.cfg.username), .("password", self.cfg.password)]
+		let body = EncodeFormBody(pairs)
+		let url = self.baseUrl + "/nacos/v1/auth/login"
+		let headers: List[struct(String, String)] = []
+		let resp = try SendWithRetry(self.http, self.cfg.retry, "POST", url, "application/x-www-form-urlencoded", body, headers, self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "nacos login rejected"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "nacos login failed with status " + resp.status.ToString()))
+		}
+		let token = try ParseNacosLoginToken(resp.Text())
+		self.SetCachedToken(token)
+		.Ok(token)
+	}
+
+	fun AppendAuthParam(self, url: String, forceRefresh: Bool) -> String ! RegistryError {
+		if self.cfg.username.Len() == 0 { return .Ok(url) }
+		var tok = self.CachedToken()
+		if forceRefresh || tok.Len() == 0 {
+			tok = try self.Login()
+		}
+		let sep = if url.Contains("?") { "&" } else { "?" }
+		.Ok(url + sep + "accessToken=" + UrlEncodeQuery(tok))
+	}
+
+	fun DoAuthed(self, method: String, rawUrl: String, contentType: String, body: String, headers: List[struct(String, String)], timeoutMs: I64) -> ghttp.Response ! RegistryError {
+		let url1 = try self.AppendAuthParam(rawUrl, false)
+		let resp = try SendWithRetry(self.http, self.cfg.retry, method, url1, contentType, body, headers, timeoutMs)
+		if (resp.status == 401 || resp.status == 403) && self.cfg.username.Len() > 0 {
+			let url2 = try self.AppendAuthParam(rawUrl, true)
+			return SendWithRetry(self.http, self.cfg.retry, method, url2, contentType, body, headers, timeoutMs)
+		}
+		.Ok(resp)
+	}
+
+	/// Reads a configuration entry from `/nacos/v2/cs/config`.
+	pub fun GetConfig(self, dataId: String, group: String) -> String ! RegistryError {
+		try ValidateIdentifier("dataId", dataId, false)
+		let grp = try self.ResolveGroup(group)
+		let url = self.baseUrl + "/nacos/v2/cs/config?dataId=" + UrlEncodeQuery(dataId) + "&group=" + UrlEncodeQuery(grp) + "&namespaceId=" + UrlEncodeQuery(self.cfg.namespace)
+		let headers: List[struct(String, String)] = []
+		let resp = try self.DoAuthed("GET", url, "", "", headers, self.cfg.limits.timeoutMs)
+		if resp.status == 404 {
+			return .Err(RegistryError.NotFound("nacos config not found: " + dataId))
+		}
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "nacos auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "nacos GetConfig failed with status " + resp.status.ToString()))
+		}
+		ParseNacosConfigResponse(resp.Text(), self.cfg.limits)
+	}
+
+	/// Publishes configuration content via `POST /nacos/v2/cs/config`.
+	pub fun PublishConfig(self, dataId: String, group: String, content: String) -> Bool ! RegistryError {
+		try ValidateIdentifier("dataId", dataId, false)
+		let grp = try self.ResolveGroup(group)
+		try CheckConfigBudget(content.Len(), self.cfg.limits)
+		let pairs: List[struct(String, String)] = [.("dataId", dataId), .("group", grp), .("namespaceId", self.cfg.namespace), .("content", content)]
+		let body = EncodeFormBody(pairs)
+		let url = self.baseUrl + "/nacos/v2/cs/config"
+		let headers: List[struct(String, String)] = []
+		let resp = try self.DoAuthed("POST", url, "application/x-www-form-urlencoded", body, headers, self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "nacos auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "nacos PublishConfig failed with status " + resp.status.ToString()))
+		}
+		ParseNacosBoolResponse(resp.Text())
+	}
+
+	/// Deletes a configuration entry via `DELETE /nacos/v2/cs/config`.
+	pub fun RemoveConfig(self, dataId: String, group: String) -> Bool ! RegistryError {
+		try ValidateIdentifier("dataId", dataId, false)
+		let grp = try self.ResolveGroup(group)
+		let url = self.baseUrl + "/nacos/v2/cs/config?dataId=" + UrlEncodeQuery(dataId) + "&group=" + UrlEncodeQuery(grp) + "&namespaceId=" + UrlEncodeQuery(self.cfg.namespace)
+		let headers: List[struct(String, String)] = []
+		let resp = try self.DoAuthed("DELETE", url, "", "", headers, self.cfg.limits.timeoutMs)
+		if resp.status == 404 { return .Ok(false) }
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "nacos auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "nacos RemoveConfig failed with status " + resp.status.ToString()))
+		}
+		ParseNacosBoolResponse(resp.Text())
+	}
+
+	/// Registers an ephemeral service instance via `POST /nacos/v2/ns/instance`.
+	pub fun RegisterInstance(self, serviceName: String, inst: ServiceInstance) -> Bool ! RegistryError {
+		try ValidateIdentifier("serviceName", serviceName, false)
+		try ValidateInstance(inst)
+		let pairs: List[struct(String, String)] = [.("serviceName", serviceName), .("groupName", self.cfg.group), .("namespaceId", self.cfg.namespace), .("ip", inst.ip), .("port", inst.port.ToString()), .("weight", inst.weight.ToString()), .("healthy", if inst.healthy { "true" } else { "false" }), .("enabled", "true"), .("ephemeral", "true")]
+		if inst.metadata.Len() > 0 {
+			pairs.Push(.("metadata", EncodeStringMapJson(inst.metadata)))
+		}
+		let body = EncodeFormBody(pairs)
+		let url = self.baseUrl + "/nacos/v2/ns/instance"
+		let headers: List[struct(String, String)] = []
+		let resp = try self.DoAuthed("POST", url, "application/x-www-form-urlencoded", body, headers, self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "nacos auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "nacos RegisterInstance failed with status " + resp.status.ToString()))
+		}
+		ParseNacosBoolResponse(resp.Text())
+	}
+
+	/// Deregisters an ephemeral service instance via `DELETE /nacos/v2/ns/instance`.
+	pub fun DeregisterInstance(self, serviceName: String, inst: ServiceInstance) -> Bool ! RegistryError {
+		try ValidateIdentifier("serviceName", serviceName, false)
+		try ValidateInstance(inst)
+		let url = self.baseUrl + "/nacos/v2/ns/instance?serviceName=" + UrlEncodeQuery(serviceName) + "&groupName=" + UrlEncodeQuery(self.cfg.group) + "&namespaceId=" + UrlEncodeQuery(self.cfg.namespace) + "&ip=" + UrlEncodeQuery(inst.ip) + "&port=" + inst.port.ToString() + "&ephemeral=true"
+		let headers: List[struct(String, String)] = []
+		let resp = try self.DoAuthed("DELETE", url, "", "", headers, self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "nacos auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "nacos DeregisterInstance failed with status " + resp.status.ToString()))
+		}
+		ParseNacosBoolResponse(resp.Text())
+	}
+
+	/// Sends an instance heartbeat via `PUT /nacos/v1/ns/instance/beat`.
+	pub fun Heartbeat(self, serviceName: String, inst: ServiceInstance) -> Bool ! RegistryError {
+		try ValidateIdentifier("serviceName", serviceName, false)
+		try ValidateInstance(inst)
+		let beatJson = EncodeNacosBeat(serviceName, self.cfg.group, inst)
+		let pairs: List[struct(String, String)] = [.("serviceName", serviceName), .("groupName", self.cfg.group), .("namespaceId", self.cfg.namespace), .("beat", beatJson)]
+		let body = EncodeFormBody(pairs)
+		let url = self.baseUrl + "/nacos/v1/ns/instance/beat"
+		let headers: List[struct(String, String)] = []
+		let resp = try self.DoAuthed("PUT", url, "application/x-www-form-urlencoded", body, headers, self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "nacos auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "nacos Heartbeat failed with status " + resp.status.ToString()))
+		}
+		.Ok(true)
+	}
+
+	/// Lists healthy instances for `serviceName` via `GET /nacos/v2/ns/instance/list`.
+	pub fun ListHealthyInstances(self, serviceName: String) -> List[ServiceInstance] ! RegistryError {
+		try ValidateIdentifier("serviceName", serviceName, false)
+		let url = self.baseUrl + "/nacos/v2/ns/instance/list?serviceName=" + UrlEncodeQuery(serviceName) + "&groupName=" + UrlEncodeQuery(self.cfg.group) + "&namespaceId=" + UrlEncodeQuery(self.cfg.namespace) + "&healthyOnly=true"
+		let headers: List[struct(String, String)] = []
+		let resp = try self.DoAuthed("GET", url, "", "", headers, self.cfg.limits.timeoutMs)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "nacos auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "nacos ListHealthyInstances failed with status " + resp.status.ToString()))
+		}
+		let all = try ParseNacosInstances(resp.Text(), self.cfg.limits)
+		.Ok(FilterHealthyInstances(all.AsSlice()))
+	}
+
+	/// Fetches healthy instances for `serviceName` and selects one by weighted round-robin.
+	pub fun SelectHealthyInstance(self, serviceName: String) -> ServiceInstance ! RegistryError {
+		let healthy = try self.ListHealthyInstances(serviceName)
+		let cursor = self.NextCursor()
+		SelectWeightedInstance(healthy.AsSlice(), cursor)
+	}
+
+	/// Performs a single MD5 long-polling watch via `POST /nacos/v1/cs/configs/listener`.
+	///
+	/// Returns `.Ok(.None)` when the config MD5 is unchanged before `timeoutMs`.
+	/// When the server reports a change, fetches and returns `.Ok(.Some(newContent))`.
+	pub fun WatchConfigOnce(self, dataId: String, group: String, lastMd5: String, timeoutMs: I64) -> ?String ! RegistryError {
+		try ValidateIdentifier("dataId", dataId, false)
+		let grp = try self.ResolveGroup(group)
+		try ValidateMd5Hex(lastMd5)
+		if timeoutMs <= 0 {
+			return .Err(RegistryError.InvalidConfig("watch timeoutMs must be > 0"))
+		}
+		let listening = EncodeNacosWatchListening(dataId, grp, lastMd5, self.cfg.namespace)
+		let body = "Listening-Configs=" + UrlEncodeQuery(listening)
+		let url = self.baseUrl + "/nacos/v1/cs/configs/listener"
+		let headers: List[struct(String, String)] = [.("Long-Pulling-Timeout", timeoutMs.ToString())]
+		let httpTimeout = timeoutMs + 5000
+		let resp = try self.DoAuthed("POST", url, "application/x-www-form-urlencoded", body, headers, httpTimeout)
+		if resp.status == 401 || resp.status == 403 {
+			return .Err(RegistryError.Auth(resp.status, "nacos auth failed"))
+		}
+		if !resp.Ok() {
+			return .Err(RegistryError.Http(resp.status, "nacos WatchConfigOnce failed with status " + resp.status.ToString()))
+		}
+		let changed = ParseNacosWatchResponse(resp.Text(), dataId, grp)
+		if !changed { return .Ok(.None) }
+		let content = try self.GetConfig(dataId, grp)
+		.Ok(.Some(content))
+	}
+}

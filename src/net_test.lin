@@ -1,0 +1,577 @@
+//! Loopback `:0` end-to-end tests for `NacosClient` and `ConsulClient`,
+//! including auth refresh, MD5 long-polling watch, `resilience` retry backoff,
+//! and 4-coroutine `--race` concurrent requests.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import resilience
+import std.encoding
+import std.net
+import std.strings
+import std.testing
+
+struct MockReply {
+	status: I64
+	contentType: String
+	body: String
+}
+
+struct MockReq {
+	method: String
+	target: String
+	headers: Map[String, String]
+	body: String
+}
+
+struct MockServer {
+	listener: net.TcpListener
+	port: I64
+	task: Task[Bool]
+	stopped: ^Channel[Bool]
+	reqCount: ^Channel[I64]
+}
+
+fun ReadMockRequest(conn: net.TcpStream) -> ?MockReq {
+	var s = conn
+	let buf: List[U8] = []
+	var headerEnd: I64 = -1
+	for true {
+		let n = match s.Read(buf, 8192) {
+			.Ok(k) => k
+			.Err(_) => return .None
+		}
+		if n == 0 { return .None }
+		let text = String.FromBytes(buf.AsSlice())
+		let idx = text.IndexOf("\r\n\r\n") ?? -1
+		if idx >= 0 {
+			headerEnd = idx
+			break
+		}
+		if buf.Len() > 65536 { return .None }
+	}
+	let head = String.FromBytes(buf.AsSlice()[0..headerEnd])
+	let lines = head.Split("\r\n")
+	if lines.Len() == 0 { return .None }
+	let first = lines[0].Split(" ")
+	if first.Len() < 2 { return .None }
+	let method = first[0]
+	let target = first[1]
+	let headers: Map[String, String] = [:]
+	var contentLen: I64 = 0
+	var li: I64 = 1
+	for li < lines.Len() {
+		let line = lines[li]
+		let col = line.IndexOf(":") ?? -1
+		if col > 0 {
+			let k = String.FromBytes(line.Bytes()[0..col]).Trim().ToAsciiLower()
+			let v = String.FromBytes(line.Bytes()[col + 1..line.Len()]).Trim()
+			headers.Set(k, v)
+			if k == "content-length" {
+				contentLen = I64.Parse(v) ?? 0
+			}
+		}
+		li += 1
+	}
+	let total = headerEnd + 4 + contentLen
+	for buf.Len() < total {
+		let n = match s.Read(buf, 8192) {
+			.Ok(k) => k
+			.Err(_) => return .None
+		}
+		if n == 0 { break }
+	}
+	let bodyEnd = if buf.Len() < total { buf.Len() } else { total }
+	let body = String.FromBytes(buf.AsSlice()[headerEnd + 4..bodyEnd])
+	.Some(MockReq{
+		method: method
+		target: target
+		headers: headers
+		body: body
+	})
+}
+
+fun WriteMockReply(conn: net.TcpStream, reply: MockReply) {
+	var s = conn
+	let reason = if reply.status == 200 {
+		"OK"
+	} else if reply.status == 401 {
+		"Unauthorized"
+	} else if reply.status == 404 {
+		"Not Found"
+	} else if reply.status == 503 {
+		"Service Unavailable"
+	} else {
+		"Status"
+	}
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 ")
+	sb.AppendI64(reply.status)
+	sb.AppendByte(b' ')
+	sb.Append(reason)
+	sb.Append("\r\nContent-Type: ")
+	sb.Append(reply.contentType)
+	sb.Append("\r\nContent-Length: ")
+	sb.AppendI64(reply.body.Len())
+	sb.Append("\r\nConnection: close\r\n\r\n")
+	sb.Append(reply.body)
+	let raw = sb.Build()
+	let slice = raw.Bytes()
+	var off: I64 = 0
+	for off < slice.Len() {
+		match s.Write(slice[off..slice.Len()]) {
+			.Ok(w) => {
+				if w <= 0 { break }
+				off += w
+			}
+			.Err(_) => break
+		}
+	}
+}
+
+fun StartMockServer(handler: (MockReq) -> MockReply) -> MockServer {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	let listener = match net.TcpListener.Listen(addr) {
+		.Ok(l) => l
+		.Err(e) => panic ("mock bind failed: " + e.ToString())
+	}
+	let port = listener.Port() as I64
+	if port <= 0 {
+		panic "mock listener returned invalid port"
+	}
+	let stopped = box Channel[Bool].New(1)
+	let reqCount = box Channel[I64].New(1)
+	_ = (*reqCount).TrySend(0)
+	let ln = listener
+	let stopCh = stopped
+	let countCh = reqCount
+	let task = spawn {
+		var l = ln
+		for true {
+			let shouldStop = match (*stopCh).TryRecv() {
+				.Ok(_) => true
+				_ => false
+			}
+			if shouldStop { break }
+			let conn = match l.Accept() {
+				.Ok(c) => c
+				.Err(_) => break
+			}
+			var c = conn
+			if let .Some(req) = ReadMockRequest(c) {
+				let prev = <-(*countCh) ?? 0
+				_ = (*countCh).TrySend(prev + 1)
+				let rep = handler(req)
+				WriteMockReply(c, rep)
+			}
+			c.Close()
+		}
+		true
+	}
+	MockServer{
+		listener: listener
+		port: port
+		task: task
+		stopped: stopped
+		reqCount: reqCount
+	}
+}
+
+fun StopMockServer(srv: MockServer) {
+	_ = (*srv.stopped).TrySend(true)
+	var l = srv.listener
+	// Close listener BEFORE Join to unblock Accept() and prevent deadlock.
+	l.Close()
+	_ = srv.task.Join()
+}
+
+fun MockBaseUrl(srv: MockServer) -> String {
+	"http://127.0.0.1:" + srv.port.ToString()
+}
+
+fun FastRetry() -> resilience.RetryPolicy {
+	resilience.RetryPolicy{
+		maxAttempts: 3
+		baseDelayMs: 5
+		maxDelayMs: 20
+		maxElapsedMs: 2000
+		backoff: .Exponential
+		jitter: false
+	}
+}
+
+// Keep the concurrent --race test first per C19.
+@Test
+fun TestConcurrentRaceNacosAndConsul(t: ^testing.Test) {
+	let srv = StartMockServer((req: MockReq) => {
+		if req.target.StartsWith("/nacos/v2/ns/instance/list") {
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "{\"code\":0,\"data\":{\"hosts\":[{\"ip\":\"10.0.0.1\",\"port\":8080,\"weight\":2,\"healthy\":true},{\"ip\":\"10.0.0.2\",\"port\":8081,\"weight\":1,\"healthy\":true}]}}"
+			}
+		} else if req.target.StartsWith("/v1/kv/") {
+			let b64 = encoding.Base64Encode("ok-val".Bytes())
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "[{\"Key\":\"app/k\",\"Value\":\"" + b64 + "\"}]"
+			}
+		} else {
+			MockReply{ status: 404; contentType: "text/plain"; body: "not found" }
+		}
+	})
+	let nClient = match NacosClient.New(NacosConfig{ baseUrl: MockBaseUrl(srv); retry: FastRetry() }) {
+		.Ok(c) => c
+		.Err(e) => {
+			StopMockServer(srv)
+			t.Fail("NacosClient.New failed: " + e.ToString())
+			return
+		}
+	}
+	let cClient = match ConsulClient.New(ConsulConfig{ baseUrl: MockBaseUrl(srv); retry: FastRetry() }) {
+		.Ok(c) => c
+		.Err(e) => {
+			nClient.Close()
+			StopMockServer(srv)
+			t.Fail("ConsulClient.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let nc = nClient
+		let cc = cClient
+		let task = spawn {
+			var okCount: I64 = 0
+			var j: I64 = 0
+			for j < 15 {
+				match nc.SelectHealthyInstance("orders") {
+					.Ok(inst) => {
+						if inst.ip == "10.0.0.1" || inst.ip == "10.0.0.2" {
+							okCount += 1
+						}
+					}
+					.Err(_) => {}
+				}
+				match cc.KvGet("app/k") {
+					.Ok(opt) => {
+						match opt {
+							.Some(v) => {
+								if v == "ok-val" {
+									okCount += 1
+								}
+							}
+							.None => {}
+						}
+					}
+					.Err(_) => {}
+				}
+				j += 1
+			}
+			okCount
+		}
+		tasks.Push(task)
+		w += 1
+	}
+
+	var totalOk: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		totalOk += tasks[ti].Join()
+		ti += 1
+	}
+	nClient.Close()
+	cClient.Close()
+	StopMockServer(srv)
+	t.Equal(totalOk, 120)
+}
+
+@Test
+fun TestNacosEndToEndAndWatchAndAuth(t: ^testing.Test) {
+	let authSeen = box Channel[I64].New(1)
+	_ = (*authSeen).TrySend(0)
+	let watchStep = box Channel[I64].New(1)
+	_ = (*watchStep).TrySend(0)
+	let configState = box Channel[String].New(1)
+	_ = (*configState).TrySend("port=8080")
+	let loginCount = authSeen
+	let wStep = watchStep
+	let cfgState = configState
+
+	let srv = StartMockServer((req: MockReq) => {
+		if req.method == "POST" && req.target == "/nacos/v1/auth/login" {
+			let n = <-(*loginCount) ?? 0
+			_ = (*loginCount).TrySend(n + 1)
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "{\"accessToken\":\"tok-" + (n + 1).ToString() + "\"}"
+			}
+		} else if req.method == "GET" && req.target.StartsWith("/nacos/v2/cs/config") {
+			if req.target.Contains("dataId=missing") {
+				MockReply{
+					status: 404
+					contentType: "application/json"
+					body: "{\"code\":20004,\"message\":\"not found\"}"
+				}
+			} else if !req.target.Contains("accessToken=tok-") {
+				MockReply{
+					status: 401
+					contentType: "application/json"
+					body: "{\"message\":\"unauthorized\"}"
+				}
+			} else {
+				let cur = <-(*cfgState) ?? ""
+				_ = (*cfgState).TrySend(cur)
+				MockReply{
+					status: 200
+					contentType: "application/json"
+					body: "{\"code\":0,\"data\":\"" + cur + "\"}"
+				}
+			}
+		} else if req.method == "POST" && req.target.StartsWith("/nacos/v2/cs/config") {
+			_ = <-(*cfgState)
+			_ = (*cfgState).TrySend("port=9090")
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "{\"code\":0,\"data\":true}"
+			}
+		} else if req.method == "DELETE" && req.target.StartsWith("/nacos/v2/cs/config") {
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "{\"code\":0,\"data\":true}"
+			}
+		} else if req.method == "POST" && req.target.StartsWith("/nacos/v2/ns/instance") {
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "{\"code\":0,\"data\":true}"
+			}
+		} else if req.method == "DELETE" && req.target.StartsWith("/nacos/v2/ns/instance") {
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "{\"code\":0,\"data\":true}"
+			}
+		} else if req.method == "PUT" && req.target.StartsWith("/nacos/v1/ns/instance/beat") {
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "{\"code\":10200}"
+			}
+		} else if req.method == "GET" && req.target.StartsWith("/nacos/v2/ns/instance/list") {
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "{\"code\":0,\"data\":{\"hosts\":[{\"ip\":\"10.2.0.1\",\"port\":8080,\"weight\":3,\"healthy\":true},{\"ip\":\"10.2.0.2\",\"port\":8081,\"weight\":1,\"healthy\":false}]}}"
+			}
+		} else if req.method == "POST" && req.target.StartsWith("/nacos/v1/cs/configs/listener") {
+			let s = <-(*wStep) ?? 0
+			_ = (*wStep).TrySend(s + 1)
+			if s == 0 {
+				// First poll: unchanged.
+				MockReply{ status: 200; contentType: "text/plain"; body: "" }
+			} else {
+				// Second poll: MD5 changed.
+				MockReply{
+					status: 200
+					contentType: "text/plain"
+					body: "app.cfg%02DEFAULT_GROUP%01"
+				}
+			}
+		} else {
+			MockReply{ status: 404; contentType: "text/plain"; body: "unknown" }
+		}
+	})
+
+	let client = match NacosClient.New(NacosConfig{
+		baseUrl: MockBaseUrl(srv)
+		username: "nacos"
+		password: "secret"
+		retry: FastRetry()
+	}) {
+		.Ok(c) => c
+		.Err(e) => {
+			StopMockServer(srv)
+			t.Fail("NacosClient.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	match client.GetConfig("app.cfg", "") {
+		.Ok(v) => t.Equal(v, "port=8080")
+		.Err(e) => t.Fail("GetConfig failed: " + e.ToString())
+	}
+	match client.GetConfig("missing", "") {
+		.Ok(_) => t.Fail("expected NotFound")
+		.Err(e) => t.Equal(e.kind.ToString(), "NotFound")
+	}
+	match client.PublishConfig("app.cfg", "DEFAULT_GROUP", "port=9090") {
+		.Ok(b) => t.Assert(b)
+		.Err(e) => t.Fail("PublishConfig failed: " + e.ToString())
+	}
+	let md5Old = Md5TextHex("port=8080")
+	match client.WatchConfigOnce("app.cfg", "DEFAULT_GROUP", md5Old, 500) {
+		.Ok(opt) => t.Assert(opt.IsNone())
+		.Err(e) => t.Fail("WatchConfigOnce unchanged failed: " + e.ToString())
+	}
+	match client.WatchConfigOnce("app.cfg", "DEFAULT_GROUP", md5Old, 500) {
+		.Ok(opt) => {
+			match opt {
+				.Some(v) => t.Equal(v, "port=9090")
+				.None => t.Fail("expected changed config")
+			}
+		}
+		.Err(e) => t.Fail("WatchConfigOnce changed failed: " + e.ToString())
+	}
+
+	let inst = ServiceInstance{
+		ip: "10.2.0.1"
+		port: 8080
+		weight: 3.0
+		healthy: true
+		metadata: ["env": "prod"]
+	}
+	match client.RegisterInstance("svc-a", inst) {
+		.Ok(b) => t.Assert(b)
+		.Err(e) => t.Fail("RegisterInstance failed: " + e.ToString())
+	}
+	match client.Heartbeat("svc-a", inst) {
+		.Ok(b) => t.Assert(b)
+		.Err(e) => t.Fail("Heartbeat failed: " + e.ToString())
+	}
+	match client.SelectHealthyInstance("svc-a") {
+		.Ok(sel) => {
+			t.Equal(sel.ip, "10.2.0.1")
+			t.Equal(sel.port, 8080)
+		}
+		.Err(e) => t.Fail("SelectHealthyInstance failed: " + e.ToString())
+	}
+	match client.DeregisterInstance("svc-a", inst) {
+		.Ok(b) => t.Assert(b)
+		.Err(e) => t.Fail("DeregisterInstance failed: " + e.ToString())
+	}
+	match client.RemoveConfig("app.cfg", "DEFAULT_GROUP") {
+		.Ok(b) => t.Assert(b)
+		.Err(e) => t.Fail("RemoveConfig failed: " + e.ToString())
+	}
+
+	client.Close()
+	StopMockServer(srv)
+}
+
+@Test
+fun TestConsulEndToEndAndTokenAndRetry(t: ^testing.Test) {
+	let attempts = box Channel[I64].New(1)
+	_ = (*attempts).TrySend(0)
+	let attCh = attempts
+	let srv = StartMockServer((req: MockReq) => {
+		let tok = req.headers.GetOr("x-consul-token", "")
+		if tok != "acl-secret" {
+			return MockReply{ status: 401; contentType: "text/plain"; body: "bad token" }
+		}
+		if req.method == "GET" && req.target == "/v1/kv/app/retry" {
+			let n = <-(*attCh) ?? 0
+			_ = (*attCh).TrySend(n + 1)
+			if n < 2 {
+				MockReply{ status: 503; contentType: "text/plain"; body: "busy" }
+			} else {
+				let b64 = encoding.Base64Encode("recovered".Bytes())
+				MockReply{
+					status: 200
+					contentType: "application/json"
+					body: "[{\"Key\":\"app/retry\",\"Value\":\"" + b64 + "\"}]"
+				}
+			}
+		} else if req.method == "GET" && req.target == "/v1/kv/app/missing" {
+			MockReply{ status: 404; contentType: "text/plain"; body: "" }
+		} else if req.method == "PUT" && req.target == "/v1/kv/app/key" {
+			MockReply{ status: 200; contentType: "text/plain"; body: "true" }
+		} else if req.method == "DELETE" && req.target == "/v1/kv/app/key" {
+			MockReply{ status: 200; contentType: "text/plain"; body: "true" }
+		} else if req.method == "PUT" && req.target == "/v1/agent/service/register" {
+			MockReply{ status: 200; contentType: "text/plain"; body: "" }
+		} else if req.method == "GET" && req.target.StartsWith("/v1/health/service/api") {
+			MockReply{
+				status: 200
+				contentType: "application/json"
+				body: "[{\"Node\":{\"Address\":\"10.3.0.1\"},\"Service\":{\"Address\":\"10.3.0.5\",\"Port\":9001,\"Weights\":{\"Passing\":2},\"Meta\":{\"dc\":\"dc1\"}},\"Checks\":[{\"Status\":\"passing\"}]}]"
+			}
+		} else {
+			MockReply{ status: 404; contentType: "text/plain"; body: "unknown" }
+		}
+	})
+
+	let client = match ConsulClient.New(ConsulConfig{ baseUrl: MockBaseUrl(srv); token: "acl-secret"; retry: FastRetry() }) {
+		.Ok(c) => c
+		.Err(e) => {
+			StopMockServer(srv)
+			t.Fail("ConsulClient.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Retry recovers on 3rd attempt after two 503 responses.
+	match client.KvGet("app/retry") {
+		.Ok(opt) => {
+			match opt {
+				.Some(v) => t.Equal(v, "recovered")
+				.None => t.Fail("expected recovered value")
+			}
+		}
+		.Err(e) => t.Fail("KvGet retry failed: " + e.ToString())
+	}
+	match client.KvGet("app/missing") {
+		.Ok(opt) => t.Assert(opt.IsNone())
+		.Err(e) => t.Fail("KvGet missing failed: " + e.ToString())
+	}
+	match client.KvPut("app/key", "hello") {
+		.Ok(b) => t.Assert(b)
+		.Err(e) => t.Fail("KvPut failed: " + e.ToString())
+	}
+	match client.KvDelete("app/key") {
+		.Ok(b) => t.Assert(b)
+		.Err(e) => t.Fail("KvDelete failed: " + e.ToString())
+	}
+	let inst = ServiceInstance{
+		ip: "10.3.0.5"
+		port: 9001
+		weight: 2.0
+		healthy: true
+		metadata: ["dc": "dc1"]
+	}
+	match client.RegisterService("api-1", "api", inst) {
+		.Ok(b) => t.Assert(b)
+		.Err(e) => t.Fail("RegisterService failed: " + e.ToString())
+	}
+	match client.HealthyServices("api") {
+		.Ok(list) => {
+			t.Equal(list.Len(), 1)
+			t.Equal(list[0].Endpoint(), "10.3.0.5:9001")
+		}
+		.Err(e) => t.Fail("HealthyServices failed: " + e.ToString())
+	}
+
+	// Auth failure with wrong token maps to .Auth.
+	let badClient = match ConsulClient.New(ConsulConfig{ baseUrl: MockBaseUrl(srv); token: "wrong"; retry: FastRetry() }) {
+		.Ok(c) => c
+		.Err(e) => {
+			client.Close()
+			StopMockServer(srv)
+			t.Fail("ConsulClient.New bad failed: " + e.ToString())
+			return
+		}
+	}
+	match badClient.KvGet("app/key") {
+		.Ok(_) => t.Fail("expected Auth error")
+		.Err(e) => t.Equal(e.kind.ToString(), "Auth")
+	}
+
+	badClient.Close()
+	client.Close()
+	StopMockServer(srv)
+}

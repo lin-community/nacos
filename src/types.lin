@@ -1,0 +1,106 @@
+//! Core configuration, budget limits, and service instance value types.
+
+import resilience
+
+/// Hard pre-allocation and request budgets shared by Nacos and Consul clients.
+pub struct RegistryLimits {
+	/// Maximum accepted configuration or KV value size in bytes (default 1 MiB).
+	pub maxConfigBytes: I64 = 1048576
+	/// Maximum number of service instances parsed from a single response (default 4096).
+	pub maxInstances: I64 = 4096
+	/// Default per-request connect and I/O timeout in milliseconds (default 10 s).
+	pub timeoutMs: I64 = 10000
+}
+
+def RegistryLimits {
+	/// Returns default conservative limits.
+	pub fun Default() -> RegistryLimits {
+		RegistryLimits{}
+	}
+
+	/// Validates that all budget limits are strictly positive.
+	pub fun Validate(self) -> Unit ! RegistryError {
+		if self.maxConfigBytes <= 0 {
+			return .Err(RegistryError.InvalidConfig("limits.maxConfigBytes must be > 0"))
+		}
+		if self.maxInstances <= 0 {
+			return .Err(RegistryError.InvalidConfig("limits.maxInstances must be > 0"))
+		}
+		if self.timeoutMs <= 0 {
+			return .Err(RegistryError.InvalidConfig("limits.timeoutMs must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Configuration for `NacosClient` (Nacos v2 HTTP OpenAPI).
+pub struct NacosConfig {
+	/// Base URL using `http://` or `https://` (e.g., `"http://127.0.0.1:8848"`).
+	pub baseUrl: String
+	/// Nacos namespace ID (`"public"` by default).
+	pub namespace: String = "public"
+	/// Default Nacos group (`"DEFAULT_GROUP"` by default).
+	pub group: String = "DEFAULT_GROUP"
+	/// Optional username for `/nacos/v1/auth/login`.
+	pub username: String = ""
+	/// Optional password for `/nacos/v1/auth/login`.
+	pub password: String = ""
+	/// Resource and timeout limits.
+	pub limits: RegistryLimits = RegistryLimits{}
+	/// Retry backoff policy for transient network, timeout, and 5xx errors.
+	pub retry: resilience.RetryPolicy = resilience.RetryPolicy{}
+}
+
+/// Service instance descriptor shared by Nacos and Consul APIs.
+pub struct ServiceInstance {
+	/// Instance IP address or hostname.
+	pub ip: String
+	/// Service listening port (`1..65535`).
+	pub port: I64
+	/// Load-balancing weight (`>= 0.0`, default `1.0`).
+	pub weight: F64 = 1.0
+	/// Health status flag (default `true`).
+	pub healthy: Bool = true
+	/// Arbitrary string metadata pairs.
+	pub metadata: Map[String, String] = [:]
+}
+
+def ServiceInstance {
+	/// Returns a shallow clone of this instance with an independent metadata map.
+	pub fun Clone(self) -> ServiceInstance {
+		let meta: Map[String, String] = [:]
+		let keys = self.metadata.Keys()
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			if let .Some(v) = self.metadata.Get(k) {
+				meta.Set(k, v)
+			}
+			i += 1
+		}
+		ServiceInstance{
+			ip: self.ip
+			port: self.port
+			weight: self.weight
+			healthy: self.healthy
+			metadata: meta
+		}
+	}
+
+	/// Formats as `"<ip>:<port>"`.
+	pub fun Endpoint(self) -> String {
+		self.ip + ":" + self.port.ToString()
+	}
+}
+
+/// Configuration for `ConsulClient` (Consul HTTP API v1).
+pub struct ConsulConfig {
+	/// Base URL using `http://` or `https://` (e.g., `"http://127.0.0.1:8500"`).
+	pub baseUrl: String
+	/// Optional ACL token sent via `X-Consul-Token`.
+	pub token: String = ""
+	/// Resource and timeout limits.
+	pub limits: RegistryLimits = RegistryLimits{}
+	/// Retry backoff policy for transient network, timeout, and 5xx errors.
+	pub retry: resilience.RetryPolicy = resilience.RetryPolicy{}
+}

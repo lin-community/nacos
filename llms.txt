@@ -1,0 +1,98 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Sans-IO JSON and form codecs for Nacos v2 OpenAPI and Consul HTTP API v1.
+- `pub fun CheckConfigBudget(byteLen: I64, limits: RegistryLimits) -> Result[Unit,RegistryError]` — Checks whether a byte length fits within `limits.maxConfigBytes`.
+- `pub fun EncodeFormBody(pairs: List[AnonPos(String,String)]) -> String` — Encodes `(key, value)` pairs as `application/x-www-form-urlencoded` body text.
+- `pub fun EncodeStringMapJson(m: Map[String,String]) -> String` — Encodes a JSON string map (`{"k":"v",...}`) safely using `json.EscapeString`.
+- `pub fun EncodeNacosWatchListening(dataId: String, group: String, contentMd5: String, namespace: String) -> String` — Encodes Nacos `Listening-Configs` value (`dataId\x02group\x02md5[\x02tenant]\x01`).
+- `pub fun ParseNacosWatchResponse(rawBody: String, dataId: String, group: String) -> Bool` — Returns `true` when a Nacos `/v1/cs/configs/listener` response reports `(dataId, group)` changed.
+- `pub fun ParseNacosConfigResponse(rawBody: String, limits: RegistryLimits) -> Result[String,RegistryError]` — Parses a Nacos v2 config GET envelope (`{"code":0,"data":"..."}`), enforcing `maxConfigBytes`.
+- `pub fun ParseNacosBoolResponse(rawBody: String) -> Result[Bool,RegistryError]` — Parses a Nacos v2 boolean response envelope (`{"code":0,"data":true}`) or raw `"true"`/`"ok"`.
+- `pub fun ParseNacosLoginToken(rawBody: String) -> Result[String,RegistryError]` — Parses a Nacos auth login reply (`{"accessToken":"..."}`).
+- `pub fun ParseNacosInstances(jsonText: String, limits: RegistryLimits) -> Result[List[ServiceInstance],RegistryError]` — Parses a Nacos v2 (`{"code":0,"data":{"hosts":[...]}}`) or v1 (`{"hosts":[...]}`)
+- `pub fun EncodeNacosBeat(serviceName: String, group: String, inst: ServiceInstance) -> String` — Encodes the JSON `beat` payload used by Nacos `/nacos/v1/ns/instance/beat`.
+- `pub fun ParseConsulKvValue(jsonText: String, limits: RegistryLimits) -> Result[Option[String],RegistryError]` — Parses a Consul `/v1/kv/<key>` JSON response array, base64-decoding `"Value"`.
+- `pub fun EncodeConsulServicePayload(id: String, name: String, inst: ServiceInstance) -> String` — Encodes the JSON registration body for Consul `PUT /v1/agent/service/register`.
+- `pub fun ParseConsulServices(jsonText: String, limits: RegistryLimits) -> Result[List[ServiceInstance],RegistryError]` — Parses a Consul `/v1/health/service/<name>?passing=true` JSON response array.
+- `pub struct ConsulClient { /* private fields */ }` — Pure-Lin client for Consul HTTP API v1 (KV store + agent registration + health discovery).
+- `pub fun ConsulClient.New(cfg: ConsulConfig) -> Result[ConsulClient,RegistryError]` — Validates `cfg` and constructs a `ConsulClient`.
+- `pub fun ConsulClient.Close(self)` — Releases idle pooled HTTP connections held by this client.
+- `pub fun ConsulClient.KvGet(self, key: String) -> Result[Option[String],RegistryError]` — Reads a KV entry from `GET /v1/kv/<key>`, returning `.Ok(.None)` on HTTP 404 or null value.
+- `pub fun ConsulClient.KvPut(self, key: String, val: String) -> Result[Bool,RegistryError]` — Writes a KV entry via `PUT /v1/kv/<key>`.
+- `pub fun ConsulClient.KvDelete(self, key: String) -> Result[Bool,RegistryError]` — Deletes a KV entry via `DELETE /v1/kv/<key>`.
+- `pub fun ConsulClient.RegisterService(self, id: String, name: String, inst: ServiceInstance) -> Result[Bool,RegistryError]` — Registers a service instance via `PUT /v1/agent/service/register`.
+- `pub fun ConsulClient.DeregisterService(self, id: String) -> Result[Bool,RegistryError]` — Deregisters a service instance via `PUT /v1/agent/service/deregister/<id>`.
+- `pub fun ConsulClient.HealthyServices(self, name: String) -> Result[List[ServiceInstance],RegistryError]` — Lists passing (healthy) instances for `name` via `GET /v1/health/service/<name>?passing=true`.
+- `pub enum RegistryErrorKind { InvalidConfig InvalidName Http Auth NotFound Parse LimitExceeded Timeout Io }` — Classification of failures returned by `nacos` APIs.
+- `pub fun RegistryErrorKind.ToString(self) -> String` — Returns the canonical variant name.
+- `pub struct RegistryError { pub kind: RegistryErrorKind pub message: String pub status: I64 }` — Structured error carrying a machine-matchable `kind`, human-readable `message`,
+- `pub fun RegistryError.New(kind: RegistryErrorKind, message: String) -> RegistryError` — Creates an error with explicit `kind` and `message`.
+- `pub fun RegistryError.WithStatus(kind: RegistryErrorKind, status: I64, message: String) -> RegistryError` — Creates an HTTP-originated error capturing the status code.
+- `pub fun RegistryError.InvalidConfig(message: String) -> RegistryError` — Creates an `.InvalidConfig` error.
+- `pub fun RegistryError.InvalidName(message: String) -> RegistryError` — Creates an `.InvalidName` error.
+- `pub fun RegistryError.Http(status: I64, message: String) -> RegistryError` — Creates an `.Http` error.
+- `pub fun RegistryError.Auth(status: I64, message: String) -> RegistryError` — Creates an `.Auth` error.
+- `pub fun RegistryError.NotFound(message: String) -> RegistryError` — Creates a `.NotFound` error.
+- `pub fun RegistryError.Parse(message: String) -> RegistryError` — Creates a `.Parse` error.
+- `pub fun RegistryError.LimitExceeded(message: String) -> RegistryError` — Creates a `.LimitExceeded` error.
+- `pub fun RegistryError.Timeout(message: String) -> RegistryError` — Creates a `.Timeout` error.
+- `pub fun RegistryError.Io(message: String) -> RegistryError` — Creates an `.Io` error.
+- `pub fun RegistryError.Kind(self) -> RegistryErrorKind` — Returns the structured error kind.
+- `pub fun RegistryError.ToString(self) -> String` — Formats as `"nacos: <Kind>: <message>"` (or with HTTP status when present).
+- `pub struct Md5Hasher { /* private fields */ }` — Incremental RFC 1321 MD5 hasher operating in constant stack space.
+- `pub fun Md5Hasher.New() -> Md5Hasher` — Creates a new MD5 hasher initialized to the RFC 1321 state vector.
+- `pub fun Md5Hasher.Update(var self, data: Slice[U8])` — Feeds `data` into the running MD5 computation.
+- `pub fun Md5Hasher.Finish(var self) -> Array[U8,16]` — Finalizes the MD5 computation and returns the 16-byte digest.
+- `pub fun Md5Hasher.FinishHex(var self) -> String` — Finalizes the MD5 computation and returns a 32-char lowercase hex string.
+- `pub fun Md5Digest(data: Slice[U8]) -> Array[U8,16]` — Computes the 16-byte RFC 1321 MD5 digest of `data`.
+- `pub fun Md5Hex(data: Slice[U8]) -> String` — Computes the 32-character lowercase hexadecimal MD5 digest of `data`.
+- `pub fun Md5TextHex(text: String) -> String` — Computes the 32-character lowercase hexadecimal MD5 digest of UTF-8 `text`.
+- `pub struct NacosClient { /* private fields */ }` — Pure-Lin client for Nacos v2 HTTP OpenAPI (config center + naming/service discovery).
+- `pub fun NacosClient.New(cfg: NacosConfig) -> Result[NacosClient,RegistryError]` — Validates `cfg` and constructs a `NacosClient`.
+- `pub fun NacosClient.Close(self)` — Releases idle pooled HTTP connections held by this client.
+- `pub fun NacosClient.GetConfig(self, dataId: String, group: String) -> Result[String,RegistryError]` — Reads a configuration entry from `/nacos/v2/cs/config`.
+- `pub fun NacosClient.PublishConfig(self, dataId: String, group: String, content: String) -> Result[Bool,RegistryError]` — Publishes configuration content via `POST /nacos/v2/cs/config`.
+- `pub fun NacosClient.RemoveConfig(self, dataId: String, group: String) -> Result[Bool,RegistryError]` — Deletes a configuration entry via `DELETE /nacos/v2/cs/config`.
+- `pub fun NacosClient.RegisterInstance(self, serviceName: String, inst: ServiceInstance) -> Result[Bool,RegistryError]` — Registers an ephemeral service instance via `POST /nacos/v2/ns/instance`.
+- `pub fun NacosClient.DeregisterInstance(self, serviceName: String, inst: ServiceInstance) -> Result[Bool,RegistryError]` — Deregisters an ephemeral service instance via `DELETE /nacos/v2/ns/instance`.
+- `pub fun NacosClient.Heartbeat(self, serviceName: String, inst: ServiceInstance) -> Result[Bool,RegistryError]` — Sends an instance heartbeat via `PUT /nacos/v1/ns/instance/beat`.
+- `pub fun NacosClient.ListHealthyInstances(self, serviceName: String) -> Result[List[ServiceInstance],RegistryError]` — Lists healthy instances for `serviceName` via `GET /nacos/v2/ns/instance/list`.
+- `pub fun NacosClient.SelectHealthyInstance(self, serviceName: String) -> Result[ServiceInstance,RegistryError]` — Fetches healthy instances for `serviceName` and selects one by weighted round-robin.
+- `pub fun NacosClient.WatchConfigOnce(self, dataId: String, group: String, lastMd5: String, timeoutMs: I64) -> Result[Option[String],RegistryError]` — Performs a single MD5 long-polling watch via `POST /nacos/v1/cs/configs/listener`.
+- `pub fun FilterHealthyInstances(instances: Slice[ServiceInstance]) -> List[ServiceInstance]` — Filters healthy instances with strictly positive weight.
+- `pub fun SelectWeightedIndex(instances: Slice[ServiceInstance], cursor: I64) -> Result[I64,RegistryError]` — Deterministically selects one healthy instance using weighted cumulative mapping
+- `pub fun SelectWeightedInstance(instances: Slice[ServiceInstance], cursor: I64) -> Result[ServiceInstance,RegistryError]` — Selects one healthy instance from `instances` using `cursor`.
+- `pub fun SelectSmoothWeightedIndex(instances: Slice[ServiceInstance], var currentWeights: List[F64]) -> Result[I64,RegistryError]` — Selects one healthy instance using a smooth weighted round-robin step (Nginx SWRR).
+- `pub fun SelectSmoothWeightedInstance(instances: Slice[ServiceInstance], var currentWeights: List[F64]) -> Result[ServiceInstance,RegistryError]` — Selects one healthy instance using smooth weighted round-robin state `currentWeights`.
+- `pub struct RegistryLimits { pub maxConfigBytes: I64 pub maxInstances: I64 pub timeoutMs: I64 }` — Hard pre-allocation and request budgets shared by Nacos and Consul clients.
+- `pub fun RegistryLimits.Default() -> RegistryLimits` — Returns default conservative limits.
+- `pub fun RegistryLimits.Validate(self) -> Result[Unit,RegistryError]` — Validates that all budget limits are strictly positive.
+- `pub struct NacosConfig { pub baseUrl: String pub namespace: String pub group: String pub username: String pub password: String pub limits: RegistryLimits pub retry: resilience.RetryPolicy }` — Configuration for `NacosClient` (Nacos v2 HTTP OpenAPI).
+- `pub struct ServiceInstance { pub ip: String pub port: I64 pub weight: F64 pub healthy: Bool pub metadata: Map[String,String] }` — Service instance descriptor shared by Nacos and Consul APIs.
+- `pub fun ServiceInstance.Clone(self) -> ServiceInstance` — Returns a shallow clone of this instance with an independent metadata map.
+- `pub fun ServiceInstance.Endpoint(self) -> String` — Formats as `"<ip>:<port>"`.
+- `pub struct ConsulConfig { pub baseUrl: String pub token: String pub limits: RegistryLimits pub retry: resilience.RetryPolicy }` — Configuration for `ConsulClient` (Consul HTTP API v1).
+- `pub fun HasControlOrNul(s: String) -> Bool` — Returns `true` when `s` contains CR, LF, NUL, or any ASCII control byte (`< 0x20` or `0x7f`).
+- `pub fun ValidateBaseUrl(rawUrl: String) -> Result[String,RegistryError]` — Validates and normalizes `baseUrl` (strips trailing `/`).
+- `pub fun ValidateIdentifier(label: String, value: String, allowEmpty: Bool) -> Result[Unit,RegistryError]` — Validates a Nacos/Consul identifier (`namespace`, `group`, `dataId`, `serviceName`, `serviceId`).
+- `pub fun ValidateConsulKey(key: String) -> Result[Unit,RegistryError]` — Validates a Consul KV key.
+- `pub fun ValidateHeaderToken(label: String, value: String) -> Result[Unit,RegistryError]` — Validates a single header value (rejects CR/LF/NUL and control bytes).
+- `pub fun ValidateInstance(inst: ServiceInstance) -> Result[Unit,RegistryError]` — Validates a `ServiceInstance` before registration or heartbeat.
+- `pub fun ValidateMd5Hex(md5: String) -> Result[Unit,RegistryError]` — Validates a Nacos `md5` parameter (must be empty or 32 hex digits).
+- `pub fun UrlEncodeQuery(s: String) -> String` — RFC 3986 percent-encodes a query component.
+- `pub fun EncodeConsulKvPath(key: String) -> String` — Percent-encodes each path segment of a validated Consul KV key, keeping `/` separators.
+

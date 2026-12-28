@@ -192,18 +192,12 @@ pub fun ParseNacosLoginToken(rawBody: String) -> String ! RegistryError {
 fun ReadJsonMetadata(obj: json.Value, key: String) -> Map[String, String] {
 	let meta: Map[String, String] = [:]
 	if let .Some(mobj) = obj.GetObj(key) {
-		let keys = mobj.Keys()
-		var i: I64 = 0
-		for i < keys.Len() {
-			let k = keys[i]
-			if let .Some(val) = mobj.Get(k) {
-				if let .Some(s) = val.AsStr() {
-					meta.Set(k, s)
-				} else {
-					meta.Set(k, val.Stringify())
-				}
+		for k, val in mobj {
+			if let .Some(s) = val.AsStr() {
+				meta.Set(k, s)
+			} else {
+				meta.Set(k, val.Stringify())
 			}
-			i += 1
 		}
 	}
 	meta

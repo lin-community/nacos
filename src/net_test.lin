@@ -40,20 +40,28 @@ fun ReadMockRequest(conn: net.TcpStream) -> ?MockReq {
 			.Ok(k) => k
 			.Err(_) => return .None
 		}
-		if n == 0 { return .None }
+		if n == 0 {
+			return .None
+		}
 		let text = String.FromBytes(buf.AsSlice())
 		let idx = text.IndexOf("\r\n\r\n") ?? -1
 		if idx >= 0 {
 			headerEnd = idx
 			break
 		}
-		if buf.Len() > 65536 { return .None }
+		if buf.Len() > 65536 {
+			return .None
+		}
 	}
 	let head = String.FromBytes(buf.AsSlice()[0..headerEnd])
 	let lines = head.Split("\r\n")
-	if lines.Len() == 0 { return .None }
+	if lines.Len() == 0 {
+		return .None
+	}
 	let first = lines[0].Split(" ")
-	if first.Len() < 2 { return .None }
+	if first.Len() < 2 {
+		return .None
+	}
 	let method = first[0]
 	let target = first[1]
 	let headers: Map[String, String] = [:]
@@ -78,7 +86,9 @@ fun ReadMockRequest(conn: net.TcpStream) -> ?MockReq {
 			.Ok(k) => k
 			.Err(_) => return .None
 		}
-		if n == 0 { break }
+		if n == 0 {
+			break
+		}
 	}
 	let bodyEnd = if buf.Len() < total { buf.Len() } else { total }
 	let body = String.FromBytes(buf.AsSlice()[headerEnd + 4..bodyEnd])
@@ -120,7 +130,9 @@ fun WriteMockReply(conn: net.TcpStream, reply: MockReply) {
 	for off < slice.Len() {
 		match s.Write(slice[off..slice.Len()]) {
 			.Ok(w) => {
-				if w <= 0 { break }
+				if w <= 0 {
+					break
+				}
 				off += w
 			}
 			.Err(_) => break
@@ -145,13 +157,15 @@ fun StartMockServer(handler: (MockReq) -> MockReply) -> MockServer {
 	let stopCh = stopped
 	let countCh = reqCount
 	let task = spawn {
-		var l = ln
+		let l = ln
 		for true {
 			let shouldStop = match (*stopCh).TryRecv() {
 				.Ok(_) => true
 				_ => false
 			}
-			if shouldStop { break }
+			if shouldStop {
+				break
+			}
 			let conn = match l.Accept() {
 				.Ok(c) => c
 				.Err(_) => break
@@ -207,14 +221,14 @@ fun TestConcurrentRaceNacosAndConsul(t: ^testing.Test) {
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "{\"code\":0,\"data\":{\"hosts\":[{\"ip\":\"10.0.0.1\",\"port\":8080,\"weight\":2,\"healthy\":true},{\"ip\":\"10.0.0.2\",\"port\":8081,\"weight\":1,\"healthy\":true}]}}"
+				body: #"{"code":0,"data":{"hosts":[{"ip":"10.0.0.1","port":8080,"weight":2,"healthy":true},{"ip":"10.0.0.2","port":8081,"weight":1,"healthy":true}]}}"#
 			}
 		} else if req.target.StartsWith("/v1/kv/") {
 			let b64 = encoding.Base64Encode("ok-val".Bytes())
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "[{\"Key\":\"app/k\",\"Value\":\"" + b64 + "\"}]"
+				body: #"[{"Key":"app/k","Value":""# + b64 + "\"}]"
 			}
 		} else {
 			MockReply{ status: 404; contentType: "text/plain"; body: "not found" }
@@ -307,20 +321,20 @@ fun TestNacosEndToEndAndWatchAndAuth(t: ^testing.Test) {
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "{\"accessToken\":\"tok-" + (n + 1).ToString() + "\"}"
+				body: #"{"accessToken":"tok-"# + (n + 1).ToString() + "\"}"
 			}
 		} else if req.method == "GET" && req.target.StartsWith("/nacos/v2/cs/config") {
 			if req.target.Contains("dataId=missing") {
 				MockReply{
 					status: 404
 					contentType: "application/json"
-					body: "{\"code\":20004,\"message\":\"not found\"}"
+					body: #"{"code":20004,"message":"not found"}"#
 				}
 			} else if !req.target.Contains("accessToken=tok-") {
 				MockReply{
 					status: 401
 					contentType: "application/json"
-					body: "{\"message\":\"unauthorized\"}"
+					body: #"{"message":"unauthorized"}"#
 				}
 			} else {
 				let cur = <-(*cfgState) ?? ""
@@ -328,7 +342,7 @@ fun TestNacosEndToEndAndWatchAndAuth(t: ^testing.Test) {
 				MockReply{
 					status: 200
 					contentType: "application/json"
-					body: "{\"code\":0,\"data\":\"" + cur + "\"}"
+					body: #"{"code":0,"data":""# + cur + "\"}"
 				}
 			}
 		} else if req.method == "POST" && req.target.StartsWith("/nacos/v2/cs/config") {
@@ -337,37 +351,37 @@ fun TestNacosEndToEndAndWatchAndAuth(t: ^testing.Test) {
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "{\"code\":0,\"data\":true}"
+				body: #"{"code":0,"data":true}"#
 			}
 		} else if req.method == "DELETE" && req.target.StartsWith("/nacos/v2/cs/config") {
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "{\"code\":0,\"data\":true}"
+				body: #"{"code":0,"data":true}"#
 			}
 		} else if req.method == "POST" && req.target.StartsWith("/nacos/v2/ns/instance") {
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "{\"code\":0,\"data\":true}"
+				body: #"{"code":0,"data":true}"#
 			}
 		} else if req.method == "DELETE" && req.target.StartsWith("/nacos/v2/ns/instance") {
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "{\"code\":0,\"data\":true}"
+				body: #"{"code":0,"data":true}"#
 			}
 		} else if req.method == "PUT" && req.target.StartsWith("/nacos/v1/ns/instance/beat") {
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "{\"code\":10200}"
+				body: #"{"code":10200}"#
 			}
 		} else if req.method == "GET" && req.target.StartsWith("/nacos/v2/ns/instance/list") {
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "{\"code\":0,\"data\":{\"hosts\":[{\"ip\":\"10.2.0.1\",\"port\":8080,\"weight\":3,\"healthy\":true},{\"ip\":\"10.2.0.2\",\"port\":8081,\"weight\":1,\"healthy\":false}]}}"
+				body: #"{"code":0,"data":{"hosts":[{"ip":"10.2.0.1","port":8080,"weight":3,"healthy":true},{"ip":"10.2.0.2","port":8081,"weight":1,"healthy":false}]}}"#
 			}
 		} else if req.method == "POST" && req.target.StartsWith("/nacos/v1/cs/configs/listener") {
 			let s = <-(*wStep) ?? 0
@@ -484,7 +498,7 @@ fun TestConsulEndToEndAndTokenAndRetry(t: ^testing.Test) {
 				MockReply{
 					status: 200
 					contentType: "application/json"
-					body: "[{\"Key\":\"app/retry\",\"Value\":\"" + b64 + "\"}]"
+					body: #"[{"Key":"app/retry","Value":""# + b64 + "\"}]"
 				}
 			}
 		} else if req.method == "GET" && req.target == "/v1/kv/app/missing" {
@@ -499,7 +513,7 @@ fun TestConsulEndToEndAndTokenAndRetry(t: ^testing.Test) {
 			MockReply{
 				status: 200
 				contentType: "application/json"
-				body: "[{\"Node\":{\"Address\":\"10.3.0.1\"},\"Service\":{\"Address\":\"10.3.0.5\",\"Port\":9001,\"Weights\":{\"Passing\":2},\"Meta\":{\"dc\":\"dc1\"}},\"Checks\":[{\"Status\":\"passing\"}]}]"
+				body: #"[{"Node":{"Address":"10.3.0.1"},"Service":{"Address":"10.3.0.5","Port":9001,"Weights":{"Passing":2},"Meta":{"dc":"dc1"}},"Checks":[{"Status":"passing"}]}]"#
 			}
 		} else {
 			MockReply{ status: 404; contentType: "text/plain"; body: "unknown" }

@@ -14,20 +14,39 @@ fun TestMd5Rfc1321Vectors(t: ^testing.Test) {
 	t.Equal(Md5TextHex("abc"), "900150983cd24fb0d6963f7d28e17f72")
 	t.Equal(Md5TextHex("message digest"), "f96b697d7cb7938d525a2f31aaf161d0")
 	t.Equal(Md5TextHex("abcdefghijklmnopqrstuvwxyz"), "c3fcd3d76192e4007dfb496cca67e13b")
-	t.Equal(Md5TextHex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"), "d174ab98d277d9f5a5611c2c9f419d9f")
-	t.Equal(Md5TextHex("12345678901234567890123456789012345678901234567890123456789012345678901234567890"), "57edf4a22be3c955ac49da2e2107b67a")
+	t.Equal(
+		Md5TextHex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+		"d174ab98d277d9f5a5611c2c9f419d9f",
+	)
+	t.Equal(
+		Md5TextHex("12345678901234567890123456789012345678901234567890123456789012345678901234567890"),
+		"57edf4a22be3c955ac49da2e2107b67a",
+	)
 }
 
 @Test
 fun TestMd5StreamingMatchesOneShot(t: ^testing.Test) {
-	let payload = "server:\n  port: 8080\nspring:\n  application:\n    name: order-service\n  datasource:\n    url: jdbc:mysql://127.0.0.1:3306/orders\n"
+	let payload = """
+		server:
+		  port: 8080
+		spring:
+		  application:
+		    name: order-service
+		  datasource:
+		    url: jdbc:mysql://127.0.0.1:3306/orders
+
+		"""
 	let expected = Md5TextHex(payload)
 	var h = Md5Hasher.New()
 	let bytes = payload.Bytes()
 	var off: I64 = 0
 	let step: I64 = 17
 	for off < bytes.Len() {
-		let end = if off + step < bytes.Len() { off + step } else { bytes.Len() }
+		let end = if off + step < bytes.Len() {
+			off + step
+		} else {
+			bytes.Len()
+		}
 		h.Update(bytes[off..end])
 		off = end
 	}
@@ -44,7 +63,21 @@ fun TestValidateBaseUrl(t: ^testing.Test) {
 		.Ok(u) => t.Equal(u, "https://nacos.example.com/prefix")
 		.Err(e) => t.Fail("expected valid https url: " + e.ToString())
 	}
-	let badUrls: List[String] = ["", "ftp://127.0.0.1:21", "file:///etc/passwd", "javascript:alert(1)", "http://", "http://:8848", "http://user:pass@127.0.0.1:8848", "http://127.0.0.1:8848?foo=bar", "http://127.0.0.1:8848#frag", "http://127.0.0.1:8848\r\nX-Inject: 1", "http://127.0.0.1:8848/a/../b", "http://127.0.0.1:8848\\evil", "http://127.0.0.1:8848\0"]
+	let badUrls: List[String] = [
+		"",
+		"ftp://127.0.0.1:21",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"http://",
+		"http://:8848",
+		"http://user:pass@127.0.0.1:8848",
+		"http://127.0.0.1:8848?foo=bar",
+		"http://127.0.0.1:8848#frag",
+		"http://127.0.0.1:8848\r\nX-Inject: 1",
+		"http://127.0.0.1:8848/a/../b",
+		"http://127.0.0.1:8848\\evil",
+		"http://127.0.0.1:8848\0",
+	]
 	var i: I64 = 0
 	for i < badUrls.Len() {
 		match ValidateBaseUrl(badUrls[i]) {
@@ -62,7 +95,10 @@ fun TestValidateIdentifiersAndKeysAdversarial(t: ^testing.Test) {
 	t.Assert(ValidateIdentifier("group", "DEFAULT_GROUP", false).IsOk())
 	t.Assert(ValidateIdentifier("serviceName", "com.example:orders-v2", false).IsOk())
 
-	let badIds: List[String] = ["", "a/b", "a\\b", "../secret", "foo..bar", "bad\r\nheader", "bad\nline", "bad\0nul", "bad?query", "bad#frag"]
+	let badIds: List[String] = [
+		"", "a/b", "a\\b", "../secret", "foo..bar", "bad\r\nheader", "bad\nline", "bad\0nul",
+		"bad?query", "bad#frag",
+	]
 	var i: I64 = 0
 	for i < badIds.Len() {
 		match ValidateIdentifier("dataId", badIds[i], false) {
@@ -73,7 +109,10 @@ fun TestValidateIdentifiersAndKeysAdversarial(t: ^testing.Test) {
 	}
 
 	t.Assert(ValidateConsulKey("config/prod/db-host").IsOk())
-	let badKeys: List[String] = ["", "/leading/slash", "trailing/slash/", "double//slash", "a/../b", "a/./b", "a\\b", "a?b=1", "a#frag", "a\r\nb", "a\0b"]
+	let badKeys: List[String] = [
+		"", "/leading/slash", "trailing/slash/", "double//slash", "a/../b", "a/./b", "a\\b",
+		"a?b=1", "a#frag", "a\r\nb", "a\0b",
+	]
 	i = 0
 	for i < badKeys.Len() {
 		match ValidateConsulKey(badKeys[i]) {
@@ -110,13 +149,17 @@ fun TestWatchPayloadEncodeAndParse(t: ^testing.Test) {
 
 	t.Assert(!ParseNacosWatchResponse("", "app.yaml", "DEFAULT_GROUP"))
 	t.Assert(ParseNacosWatchResponse("app.yaml%02DEFAULT_GROUP%01", "app.yaml", "DEFAULT_GROUP"))
-	t.Assert(ParseNacosWatchResponse("other.yaml%02DEFAULT_GROUP%01app.yaml%02DEFAULT_GROUP%02ns1%01", "app.yaml", "DEFAULT_GROUP"))
+	t.Assert(ParseNacosWatchResponse(
+		"other.yaml%02DEFAULT_GROUP%01app.yaml%02DEFAULT_GROUP%02ns1%01",
+		"app.yaml",
+		"DEFAULT_GROUP",
+	))
 	t.Assert(!ParseNacosWatchResponse("other.yaml%02DEFAULT_GROUP%01", "app.yaml", "DEFAULT_GROUP"))
 }
 
 @Test
 fun TestParseNacosInstancesAndLimits(t: ^testing.Test) {
-	let v2Json = "{\"code\":0,\"message\":\"success\",\"data\":{\"hosts\":[{\"ip\":\"10.0.0.1\",\"port\":8080,\"weight\":3.0,\"healthy\":true,\"enabled\":true,\"metadata\":{\"zone\":\"a\"}},{\"ip\":\"10.0.0.2\",\"port\":8081,\"weight\":1.0,\"healthy\":false,\"enabled\":true},{\"ip\":\"10.0.0.3\",\"port\":8082,\"weight\":2.0,\"healthy\":true,\"enabled\":false}]}}"
+	let v2Json = #"{"code":0,"message":"success","data":{"hosts":[{"ip":"10.0.0.1","port":8080,"weight":3.0,"healthy":true,"enabled":true,"metadata":{"zone":"a"}},{"ip":"10.0.0.2","port":8081,"weight":1.0,"healthy":false,"enabled":true},{"ip":"10.0.0.3","port":8082,"weight":2.0,"healthy":true,"enabled":false}]}}"#
 	let limits = RegistryLimits{ maxInstances: 3 }
 	match ParseNacosInstances(v2Json, limits) {
 		.Ok(list) => {
@@ -139,7 +182,7 @@ fun TestParseNacosInstancesAndLimits(t: ^testing.Test) {
 	}
 
 	// v1 format compatibility.
-	let v1Json = "{\"hosts\":[{\"ip\":\"192.168.1.5\",\"port\":9000,\"weight\":5,\"healthy\":true}]}"
+	let v1Json = #"{"hosts":[{"ip":"192.168.1.5","port":9000,"weight":5,"healthy":true}]}"#
 	match ParseNacosInstances(v1Json, limits) {
 		.Ok(list) => {
 			t.Equal(list.Len(), 1)
@@ -151,7 +194,7 @@ fun TestParseNacosInstancesAndLimits(t: ^testing.Test) {
 
 @Test
 fun TestParseNacosConfigBudgetBoundary(t: ^testing.Test) {
-	let payload = "{\"code\":0,\"data\":\"hello\"}"
+	let payload = #"{"code":0,"data":"hello"}"#
 	// Exact boundary: payload length passes.
 	let exactLimits = RegistryLimits{ maxConfigBytes: payload.Len() }
 	match ParseNacosConfigResponse(payload, exactLimits) {
@@ -165,7 +208,7 @@ fun TestParseNacosConfigBudgetBoundary(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind.ToString(), "LimitExceeded")
 	}
 	// Code 20004 maps to NotFound.
-	match ParseNacosConfigResponse("{\"code\":20004,\"message\":\"not found\"}", RegistryLimits{ maxConfigBytes: 128 }) {
+	match ParseNacosConfigResponse(#"{"code":20004,"message":"not found"}"#, RegistryLimits{ maxConfigBytes: 128 }) {
 		.Ok(_) => t.Fail("expected NotFound")
 		.Err(e) => t.Equal(e.kind.ToString(), "NotFound")
 	}
@@ -174,7 +217,7 @@ fun TestParseNacosConfigBudgetBoundary(t: ^testing.Test) {
 @Test
 fun TestParseConsulKvAndServicesAndLimits(t: ^testing.Test) {
 	let b64 = encoding.Base64Encode("db=postgres".Bytes())
-	let kvJson = "[{\"Key\":\"app/db\",\"Value\":\"" + b64 + "\"}]"
+	let kvJson = #"[{"Key":"app/db","Value":""# + b64 + "\"}]"
 	let limits = RegistryLimits{ maxConfigBytes: 11; maxInstances: 2 }
 	match ParseConsulKvValue(kvJson, limits) {
 		.Ok(opt) => {
@@ -192,12 +235,12 @@ fun TestParseConsulKvAndServicesAndLimits(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind.ToString(), "LimitExceeded")
 	}
 	// Null value yields None.
-	match ParseConsulKvValue("[{\"Key\":\"empty\",\"Value\":null}]", limits) {
+	match ParseConsulKvValue(#"[{"Key":"empty","Value":null}]"#, limits) {
 		.Ok(opt) => t.Assert(opt.IsNone())
 		.Err(e) => t.Fail("unexpected error: " + e.ToString())
 	}
 
-	let svcJson = "[{\"Node\":{\"Address\":\"10.1.0.1\"},\"Service\":{\"Address\":\"\",\"Port\":8080,\"Weights\":{\"Passing\":4},\"Meta\":{\"ver\":\"1\"}},\"Checks\":[{\"Status\":\"passing\"}]},{\"Node\":{\"Address\":\"10.1.0.2\"},\"Service\":{\"Address\":\"10.1.0.9\",\"Port\":8081,\"Weights\":{\"Passing\":2}},\"Checks\":[{\"Status\":\"critical\"}]}]"
+	let svcJson = #"[{"Node":{"Address":"10.1.0.1"},"Service":{"Address":"","Port":8080,"Weights":{"Passing":4},"Meta":{"ver":"1"}},"Checks":[{"Status":"passing"}]},{"Node":{"Address":"10.1.0.2"},"Service":{"Address":"10.1.0.9","Port":8081,"Weights":{"Passing":2}},"Checks":[{"Status":"critical"}]}]"#
 	match ParseConsulServices(svcJson, limits) {
 		.Ok(list) => {
 			t.Equal(list.Len(), 2)
@@ -219,27 +262,32 @@ fun TestParseConsulKvAndServicesAndLimits(t: ^testing.Test) {
 
 @Test
 fun TestSmoothWeightedAndStress(t: ^testing.Test) {
-	let insts: List[ServiceInstance] = [ServiceInstance{
-		ip: "a"
-		port: 1
-		weight: 5.0
-		healthy: true
-	}, ServiceInstance{
-		ip: "b"
-		port: 2
-		weight: 1.0
-		healthy: true
-	}, ServiceInstance{
-		ip: "c"
-		port: 3
-		weight: 1.0
-		healthy: true
-	}, ServiceInstance{
-		ip: "dead"
-		port: 4
-		weight: 99.0
-		healthy: false
-	}]
+	let insts: List[ServiceInstance] = [
+		ServiceInstance{
+			ip: "a"
+			port: 1
+			weight: 5.0
+			healthy: true
+		},
+		ServiceInstance{
+			ip: "b"
+			port: 2
+			weight: 1.0
+			healthy: true
+		},
+		ServiceInstance{
+			ip: "c"
+			port: 3
+			weight: 1.0
+			healthy: true
+		},
+		ServiceInstance{
+			ip: "dead"
+			port: 4
+			weight: 99.0
+			healthy: false
+		},
+	]
 	var cw: List[F64] = []
 	var countA: I64 = 0
 	var countB: I64 = 0

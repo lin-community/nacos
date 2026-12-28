@@ -14,7 +14,9 @@ pub fun HasControlOrNul(s: String) -> Bool {
 	var i: I64 = 0
 	for i < n {
 		let b = s.ByteAt(i)
-		if b < 0x20u8 || b == 0x7fu8 { return true }
+		if b < 0x20u8 || b == 0x7fu8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -27,7 +29,9 @@ fun HasWhitespaceOrControl(s: String) -> Bool {
 	var i: I64 = 0
 	for i < n {
 		let b = s.ByteAt(i)
-		if b <= 0x20u8 || b == 0x7fu8 { return true }
+		if b <= 0x20u8 || b == 0x7fu8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -68,7 +72,11 @@ pub fun ValidateBaseUrl(rawUrl: String) -> String ! RegistryError {
 	}
 	let rest = String.FromBytes(trimmed.Bytes()[schemeEnd..trimmed.Len()])
 	let slashIdx = rest.IndexOf("/") ?? -1
-	let authority = if slashIdx >= 0 { String.FromBytes(rest.Bytes()[0..slashIdx]) } else { rest }
+	let authority = if slashIdx >= 0 {
+		String.FromBytes(rest.Bytes()[0..slashIdx])
+	} else {
+		rest
+	}
 	if authority.Len() == 0 {
 		return .Err(RegistryError.InvalidConfig("baseUrl must include a host"))
 	}
@@ -93,7 +101,9 @@ pub fun ValidateBaseUrl(rawUrl: String) -> String ! RegistryError {
 /// Rejects `/`, `\`, `..`, `?`, `#`, CR/LF/NUL, and ASCII control bytes.
 pub fun ValidateIdentifier(label: String, value: String, allowEmpty: Bool) -> Unit ! RegistryError {
 	if value.Len() == 0 {
-		if allowEmpty { return .Ok(.()) }
+		if allowEmpty {
+			return .Ok(.())
+		}
 		return .Err(RegistryError.InvalidName(label + " must not be empty"))
 	}
 	if value.Len() > 256 {
@@ -201,14 +211,16 @@ pub fun ValidateInstance(inst: ServiceInstance) -> Unit ! RegistryError {
 
 /// Validates a Nacos `md5` parameter (must be empty or 32 hex digits).
 pub fun ValidateMd5Hex(md5: String) -> Unit ! RegistryError {
-	if md5.Len() == 0 { return .Ok(.()) }
+	if md5.Len() == 0 {
+		return .Ok(.())
+	}
 	if md5.Len() != 32 {
 		return .Err(RegistryError.InvalidName("lastMd5 must be empty or 32 hex characters"))
 	}
 	var i: I64 = 0
 	for i < 32 {
 		let b = md5.ByteAt(i)
-		let isHex = b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F'
+		let isHex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
 		if !isHex {
 			return .Err(RegistryError.InvalidName("lastMd5 contains non-hex character"))
 		}

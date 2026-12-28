@@ -112,8 +112,14 @@ def RegistryError {
 def RegistryError: ToString {
 	/// Formats as `"nacos: <Kind>: <message>"` (or with HTTP status when present).
 	pub fun ToString(self) -> String {
-		let head = if self.status > 0 { "nacos: " + self.kind.ToString() + "(" + self.status.ToString() + ")" } else { "nacos: " + self.kind.ToString() }
-		if self.message.Len() == 0 { return head }
+		let head = if self.status > 0 {
+			"nacos: " + self.kind.ToString() + "(" + self.status.ToString() + ")"
+		} else {
+			"nacos: " + self.kind.ToString()
+		}
+		if self.message.Len() == 0 {
+			return head
+		}
 		head + ": " + self.message
 	}
 }

@@ -10,9 +10,9 @@ import std.strings
 const MAX_JSON_DEPTH: I64 = 64
 
 /// Parses JSON strictly (no duplicate object keys, bounded depth).
-fun ParseJsonStrict(src: String) -> json.JsonValue ! RegistryError {
-	let opts = json.ParseOptions{ allowDuplicateKeys: false; maxDepth: MAX_JSON_DEPTH }
-	match json.JsonValue.ParseWith(src, opts) {
+fun ParseJsonStrict(src: String) -> json.Value ! RegistryError {
+	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: MAX_JSON_DEPTH }
+	match json.Value.ParseWith(src, opts) {
 		.Ok(v) => .Ok(v)
 		.Err(e) => .Err(RegistryError.Parse("invalid JSON: " + e.ToString()))
 	}
@@ -88,7 +88,9 @@ pub fun EncodeNacosWatchListening(dataId: String, group: String, contentMd5: Str
 /// Nacos returns URL-encoded or raw `dataId\x02group[\x02tenant]\x01` entries separated by `\x01`.
 pub fun ParseNacosWatchResponse(rawBody: String, dataId: String, group: String) -> Bool {
 	let trimmed = rawBody.Trim()
-	if trimmed.Len() == 0 { return false }
+	if trimmed.Len() == 0 {
+		return false
+	}
 	let decoded = match encoding.UrlDecode(trimmed) {
 		.Ok(bs) => String.FromBytes(bs.AsSlice())
 		.Err(_) => trimmed
@@ -99,7 +101,9 @@ pub fun ParseNacosWatchResponse(rawBody: String, dataId: String, group: String) 
 		let rec = records[i].Trim()
 		if rec.Len() > 0 {
 			let parts = rec.Split("\x02")
-			if parts.Len() >= 2 && parts[0] == dataId && parts[1] == group { return true }
+			if parts.Len() >= 2 && parts[0] == dataId && parts[1] == group {
+				return true
+			}
 		}
 		i += 1
 	}
@@ -143,8 +147,12 @@ pub fun ParseNacosConfigResponse(rawBody: String, limits: RegistryLimits) -> Str
 /// Parses a Nacos v2 boolean response envelope (`{"code":0,"data":true}`) or raw `"true"`/`"ok"`.
 pub fun ParseNacosBoolResponse(rawBody: String) -> Bool ! RegistryError {
 	let trimmed = rawBody.Trim()
-	if trimmed == "true" || trimmed == "ok" { return .Ok(true) }
-	if trimmed == "false" { return .Ok(false) }
+	if trimmed == "true" || trimmed == "ok" {
+		return .Ok(true)
+	}
+	if trimmed == "false" {
+		return .Ok(false)
+	}
 	let root = try ParseJsonStrict(trimmed)
 	let code = root.GetInt("code") ?? -1
 	if code != 0 {
@@ -181,7 +189,7 @@ pub fun ParseNacosLoginToken(rawBody: String) -> String ! RegistryError {
 	}
 }
 
-fun ReadJsonMetadata(obj: json.JsonValue, key: String) -> Map[String, String] {
+fun ReadJsonMetadata(obj: json.Value, key: String) -> Map[String, String] {
 	let meta: Map[String, String] = [:]
 	if let .Some(mobj) = obj.GetObj(key) {
 		let keys = mobj.Keys()
@@ -201,7 +209,7 @@ fun ReadJsonMetadata(obj: json.JsonValue, key: String) -> Map[String, String] {
 	meta
 }
 
-fun ReadJsonWeight(obj: json.JsonValue, key: String) -> F64 {
+fun ReadJsonWeight(obj: json.Value, key: String) -> F64 {
 	match obj.Get(key) {
 		.Some(v) => {
 			match v.AsFloat() {
@@ -288,15 +296,15 @@ pub fun ParseNacosInstances(jsonText: String, limits: RegistryLimits) -> List[Se
 /// Encodes the JSON `beat` payload used by Nacos `/nacos/v1/ns/instance/beat`.
 pub fun EncodeNacosBeat(serviceName: String, group: String, inst: ServiceInstance) -> String {
 	let sb = StringBuilder.New()
-	sb.Append("{\"serviceName\":")
+	sb.Append(#"{"serviceName":"#)
 	sb.Append(json.EscapeString(group + "@@" + serviceName))
-	sb.Append(",\"ip\":")
+	sb.Append(#","ip":"#)
 	sb.Append(json.EscapeString(inst.ip))
-	sb.Append(",\"port\":")
+	sb.Append(#","port":"#)
 	sb.AppendI64(inst.port)
-	sb.Append(",\"weight\":")
+	sb.Append(#","weight":"#)
 	sb.Append(inst.weight.ToString())
-	sb.Append(",\"metadata\":")
+	sb.Append(#","metadata":"#)
 	sb.Append(EncodeStringMapJson(inst.metadata))
 	sb.AppendByte(b'}')
 	sb.Build()
@@ -311,11 +319,15 @@ pub fun ParseConsulKvValue(jsonText: String, limits: RegistryLimits) -> ?String 
 		.Some(a) => a
 		.None => return .Err(RegistryError.Parse("consul KV response must be a JSON array"))
 	}
-	if arr.Len() == 0 { return .Ok(.None) }
+	if arr.Len() == 0 {
+		return .Ok(.None)
+	}
 	let first = arr[0]
 	match first.Get("Value") {
 		.Some(v) => {
-			if v.IsNull() { return .Ok(.None) }
+			if v.IsNull() {
+				return .Ok(.None)
+			}
 			let b64 = match v.AsStr() {
 				.Some(s) => s
 				.None => return .Err(RegistryError.Parse("consul KV Value field must be string or null"))
@@ -338,21 +350,21 @@ pub fun ParseConsulKvValue(jsonText: String, limits: RegistryLimits) -> ?String 
 /// Encodes the JSON registration body for Consul `PUT /v1/agent/service/register`.
 pub fun EncodeConsulServicePayload(id: String, name: String, inst: ServiceInstance) -> String {
 	let sb = StringBuilder.New()
-	sb.Append("{\"ID\":")
+	sb.Append(#"{"ID":"#)
 	sb.Append(json.EscapeString(id))
-	sb.Append(",\"Name\":")
+	sb.Append(#","Name":"#)
 	sb.Append(json.EscapeString(name))
-	sb.Append(",\"Address\":")
+	sb.Append(#","Address":"#)
 	sb.Append(json.EscapeString(inst.ip))
-	sb.Append(",\"Port\":")
+	sb.Append(#","Port":"#)
 	sb.AppendI64(inst.port)
-	sb.Append(",\"Meta\":")
+	sb.Append(#","Meta":"#)
 	sb.Append(EncodeStringMapJson(inst.metadata))
 	if inst.weight >= 1.0 {
 		let w = inst.weight as I64
-		sb.Append(",\"Weights\":{\"Passing\":")
+		sb.Append(#","Weights":{"Passing":"#)
 		sb.AppendI64(w)
-		sb.Append(",\"Warning\":1}")
+		sb.Append(#","Warning":1}"#)
 	}
 	sb.AppendByte(b'}')
 	sb.Build()

@@ -1,12 +1,12 @@
 [package]
 name = "nacos"
-version = "0.1.1"
-lin = ">=0.21.0"
+version = "0.1.2"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin Nacos v2 OpenAPI and Consul HTTP API client: config get/publish/remove, MD5 long-polling watch, service registration, heartbeat, weighted healthy instance selection, Consul KV/health APIs, and resilience backoff retries."
 description_zh = "纯 Lin 的 Nacos v2 OpenAPI 与 Consul HTTP API 客户端：配置读取/发布/删除、MD5 长轮询监听、服务注册/心跳/注销、健康实例加权轮询挑选、Consul KV 与健康服务接口，内置 resilience 退避重试。"
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/grove" = ">=0.3.2"
+grove = { pkg = "lin-community/grove", version = ">=0.7.0", features = ["http"] }
 "lin-community/resilience" = ">=0.1.0"

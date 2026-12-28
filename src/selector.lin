@@ -48,7 +48,9 @@ pub fun SelectWeightedIndex(instances: Slice[ServiceInstance], cursor: I64) -> I
 		if inst.healthy && inst.weight == inst.weight && inst.weight > 0.0 {
 			lastHealthy = i
 			acc += inst.weight
-			if target < acc { return .Ok(i) }
+			if target < acc {
+				return .Ok(i)
+			}
 		}
 		i += 1
 	}
@@ -66,7 +68,10 @@ pub fun SelectWeightedInstance(instances: Slice[ServiceInstance], cursor: I64) -
 /// Updates `currentWeights` in place (auto-resizing if needed) and returns the chosen
 /// index. Produces optimal interleaving for uneven weights (e.g., `[5, 1, 1]` yields
 /// `A, A, B, A, C, A, A`). Returns `.NotFound` when no healthy instance exists.
-pub fun SelectSmoothWeightedIndex(instances: Slice[ServiceInstance], var currentWeights: List[F64]) -> I64 ! RegistryError {
+pub fun SelectSmoothWeightedIndex(
+	instances: Slice[ServiceInstance],
+	var currentWeights: List[F64],
+) -> I64 ! RegistryError {
 	let n = instances.Len()
 	if currentWeights.Len() != n {
 		currentWeights.Clear()
@@ -101,7 +106,10 @@ pub fun SelectSmoothWeightedIndex(instances: Slice[ServiceInstance], var current
 }
 
 /// Selects one healthy instance using smooth weighted round-robin state `currentWeights`.
-pub fun SelectSmoothWeightedInstance(instances: Slice[ServiceInstance], var currentWeights: List[F64]) -> ServiceInstance ! RegistryError {
+pub fun SelectSmoothWeightedInstance(
+	instances: Slice[ServiceInstance],
+	var currentWeights: List[F64],
+) -> ServiceInstance ! RegistryError {
 	let n = instances.Len()
 	if currentWeights.Len() != n {
 		currentWeights.Clear()

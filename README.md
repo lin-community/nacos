@@ -8,6 +8,11 @@ Pure-Lin client for **Nacos v2 HTTP OpenAPI** and **Consul HTTP API v1**, built 
 
 ## Features
 
+- **Nacos 2.x gRPC (port 9848) Bidirectional Push (`NacosGrpcSession`, `NacosGrpcPayload`)**:
+  - Protobuf `Metadata`/`Payload` + 5-byte gRPC message framing via `lin-community/grpc` (`>=0.2.3`) for `ServerCheckRequest`, `HealthCheckRequest`, `ConfigChangeNotifyRequest`, `NotifySubscriberRequest`, `InstanceRequest`, and `SubscribeServiceRequest`.
+  - Bidirectional push state machine (`Disconnected -> Connected -> Reconnecting -> Closed`) with automatic ACK frame generation and `maxConfigBytes` / `maxInstances` caps.
+- **Background `HeartbeatManager`**:
+  - Thread-safe (`std.sync.RwLock`) auto-heartbeat & watch keepalive loop with jittered exponential backoff (`ComputeJitteredBackoffMs`), automatic `.Reconnecting` trigger, and deterministic graceful `Stop()`.
 - **Nacos v2 OpenAPI (`NacosClient`)**:
   - Config center: `GetConfig`, `PublishConfig`, `RemoveConfig`, and MD5 long-polling `WatchConfigOnce`
   - Service discovery: `RegisterInstance`, `DeregisterInstance`, `Heartbeat`, `ListHealthyInstances`, and weighted round-robin `SelectHealthyInstance`

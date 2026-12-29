@@ -1,0 +1,626 @@
+//! Nacos 2.x gRPC (port 9848) `Metadata` / `Payload` Protobuf + gRPC framing codecs
+//! and bidirectional push client state machine (`NacosGrpcSession`).
+
+import grpc
+import std.json
+
+/// Standard Nacos 2.x gRPC port offset (`httpPort + 1000`, default `9848`).
+pub const NACOS_GRPC_DEFAULT_PORT: I64 = 9848
+
+/// Unary RPC method path in Nacos 2.x `Request` gRPC service.
+pub const NACOS_GRPC_REQUEST_PATH: String = "/Request/request"
+
+/// Bidirectional streaming RPC method path in Nacos 2.x `BiRequestStream` gRPC service.
+pub const NACOS_GRPC_BI_STREAM_PATH: String = "/BiRequestStream/requestBiStream"
+
+const MAX_PROTO_HEADERS: I64 = 256
+
+/// Nacos 2.x gRPC `Metadata` message (field 3 = `type`, field 7 = `headers`, field 8 = `clientIp`).
+pub struct NacosGrpcMetadata {
+	pub msgType: String
+	pub clientIp: String = ""
+	pub headers: Map[String, String] = [:]
+}
+
+/// Nacos 2.x gRPC `Payload` envelope (field 2 = `metadata`, field 3 = `google.protobuf.Any` JSON body).
+pub struct NacosGrpcPayload {
+	pub metadata: NacosGrpcMetadata
+	pub bodyJson: String
+}
+
+// --- Minimal Strict Protobuf Wire Helpers (Length-Delimited & Varint) ---
+
+fun AppendProtoVarint(out: List[U8], value: U64) {
+	var v = value
+	for true {
+		if v < 0x80u64 {
+			out.Push(v as U8)
+			return
+		}
+		out.Push(((v & 0x7Fu64) | 0x80u64) as U8)
+		v = v >> 7
+	}
+}
+
+fun AppendProtoTag(out: List[U8], fieldNum: U64, wireType: U64) {
+	AppendProtoVarint(out, (fieldNum << 3) | (wireType & 7u64))
+}
+
+fun AppendProtoBytesField(out: List[U8], fieldNum: U64, bytes: Slice[U8]) {
+	AppendProtoTag(out, fieldNum, 2u64)
+	AppendProtoVarint(out, bytes.Len() as U64)
+	if bytes.Len() > 0 {
+		out.AppendSlice(bytes)
+	}
+}
+
+fun AppendProtoStringField(out: List[U8], fieldNum: U64, s: String) {
+	if s.Len() == 0 {
+		return
+	}
+	AppendProtoBytesField(out, fieldNum, s.Bytes())
+}
+
+fun ReadProtoVarint(data: Slice[U8], pos: I64) -> struct(U64, I64) ! RegistryError {
+	var shift: U64 = 0u64
+	var acc: U64 = 0u64
+	var i = pos
+	for i < data.Len() && shift < 64u64 {
+		let b = data[i] as U64
+		acc = acc | ((b & 0x7Fu64) << shift)
+		i += 1
+		if (b & 0x80u64) == 0u64 {
+			return .Ok(.(acc, i))
+		}
+		shift += 7u64
+	}
+	.Err(RegistryError.Parse("nacos grpc: truncated or overflowing protobuf varint"))
+}
+
+fun ReadProtoLengthDelimited(data: Slice[U8], pos: I64, maxBytes: I64) -> struct(Slice[U8], I64) ! RegistryError {
+	let lenPair = try ReadProtoVarint(data, pos)
+	if lenPair.0 > maxBytes as U64 {
+		return .Err(RegistryError.LimitExceeded("nacos grpc: protobuf field exceeds maxConfigBytes"))
+	}
+	let flen = lenPair.0 as I64
+	let nextPos = lenPair.1
+	if flen < 0 || data.Len() - nextPos < flen {
+		return .Err(RegistryError.Parse("nacos grpc: truncated protobuf length-delimited field"))
+	}
+	.Ok(.(data[nextPos..nextPos + flen], nextPos + flen))
+}
+
+fun SkipProtoField(data: Slice[U8], pos: I64, wireType: U64, maxBytes: I64) -> I64 ! RegistryError {
+	match wireType {
+		0u64 => {
+			let vp = try ReadProtoVarint(data, pos)
+			.Ok(vp.1)
+		}
+		1u64 => {
+			if data.Len() - pos < 8 {
+				return .Err(RegistryError.Parse("nacos grpc: truncated fixed64 field"))
+			}
+			.Ok(pos + 8)
+		}
+		2u64 => {
+			let lp = try ReadProtoLengthDelimited(data, pos, maxBytes)
+			.Ok(lp.1)
+		}
+		5u64 => {
+			if data.Len() - pos < 4 {
+				return .Err(RegistryError.Parse("nacos grpc: truncated fixed32 field"))
+			}
+			.Ok(pos + 4)
+		}
+		_ => .Err(RegistryError.Parse("nacos grpc: unsupported protobuf wire type"))
+	}
+}
+
+fun EncodeMetadataProto(meta: NacosGrpcMetadata) -> List[U8] {
+	let out = List[U8].WithCapacity(32 + meta.msgType.Len() + meta.clientIp.Len())
+	AppendProtoStringField(out, 3u64, meta.msgType)
+	for k, v in meta.headers {
+		let entry = List[U8].WithCapacity(k.Len() + v.Len() + 8)
+		AppendProtoBytesField(entry, 1u64, k.Bytes())
+		AppendProtoBytesField(entry, 2u64, v.Bytes())
+		AppendProtoBytesField(out, 7u64, entry.AsSlice())
+	}
+	AppendProtoStringField(out, 8u64, meta.clientIp)
+	out
+}
+
+fun DecodeHeaderMapEntry(entryBytes: Slice[U8], maxBytes: I64) -> struct(String, String) ! RegistryError {
+	var pos: I64 = 0
+	var key = ""
+	var val = ""
+	for pos < entryBytes.Len() {
+		let tagPair = try ReadProtoVarint(entryBytes, pos)
+		let fieldNum = tagPair.0 >> 3
+		let wireType = tagPair.0 & 7u64
+		pos = tagPair.1
+		if fieldNum == 1u64 && wireType == 2u64 {
+			let sp = try ReadProtoLengthDelimited(entryBytes, pos, maxBytes)
+			key = String.FromBytes(sp.0)
+			pos = sp.1
+		} else if fieldNum == 2u64 && wireType == 2u64 {
+			let sp = try ReadProtoLengthDelimited(entryBytes, pos, maxBytes)
+			val = String.FromBytes(sp.0)
+			pos = sp.1
+		} else {
+			pos = try SkipProtoField(entryBytes, pos, wireType, maxBytes)
+		}
+	}
+	.Ok(.(key, val))
+}
+
+fun DecodeMetadataProto(data: Slice[U8], maxBytes: I64) -> NacosGrpcMetadata ! RegistryError {
+	var pos: I64 = 0
+	var msgType = ""
+	var clientIp = ""
+	let headers: Map[String, String] = [:]
+	for pos < data.Len() {
+		let tagPair = try ReadProtoVarint(data, pos)
+		let fieldNum = tagPair.0 >> 3
+		let wireType = tagPair.0 & 7u64
+		pos = tagPair.1
+		if fieldNum == 3u64 && wireType == 2u64 {
+			let sp = try ReadProtoLengthDelimited(data, pos, maxBytes)
+			msgType = String.FromBytes(sp.0)
+			pos = sp.1
+		} else if fieldNum == 7u64 && wireType == 2u64 {
+			if headers.Len() >= MAX_PROTO_HEADERS {
+				return .Err(RegistryError.LimitExceeded("nacos grpc: metadata header count exceeds cap"))
+			}
+			let ep = try ReadProtoLengthDelimited(data, pos, maxBytes)
+			let kv = try DecodeHeaderMapEntry(ep.0, maxBytes)
+			headers.Set(kv.0, kv.1)
+			pos = ep.1
+		} else if fieldNum == 8u64 && wireType == 2u64 {
+			let sp = try ReadProtoLengthDelimited(data, pos, maxBytes)
+			clientIp = String.FromBytes(sp.0)
+			pos = sp.1
+		} else {
+			pos = try SkipProtoField(data, pos, wireType, maxBytes)
+		}
+	}
+	.Ok(NacosGrpcMetadata{ msgType: msgType; clientIp: clientIp; headers: headers })
+}
+
+fun EncodeAnyBodyProto(bodyJson: String) -> List[U8] {
+	let out = List[U8].WithCapacity(bodyJson.Len() + 8)
+	// google.protobuf.Any: field 2 = value (raw UTF-8 JSON bytes)
+	AppendProtoBytesField(out, 2u64, bodyJson.Bytes())
+	out
+}
+
+fun DecodeAnyBodyProto(data: Slice[U8], maxBytes: I64) -> String ! RegistryError {
+	var pos: I64 = 0
+	var body = ""
+	for pos < data.Len() {
+		let tagPair = try ReadProtoVarint(data, pos)
+		let fieldNum = tagPair.0 >> 3
+		let wireType = tagPair.0 & 7u64
+		pos = tagPair.1
+		if fieldNum == 2u64 && wireType == 2u64 {
+			let sp = try ReadProtoLengthDelimited(data, pos, maxBytes)
+			body = String.FromBytes(sp.0)
+			pos = sp.1
+		} else {
+			pos = try SkipProtoField(data, pos, wireType, maxBytes)
+		}
+	}
+	.Ok(body)
+}
+
+def NacosGrpcPayload {
+	/// Encodes this Nacos 2.x `Payload` as raw Protobuf bytes.
+	pub fun EncodeProtobuf(self) -> List[U8] {
+		let metaBytes = EncodeMetadataProto(self.metadata)
+		let bodyBytes = EncodeAnyBodyProto(self.bodyJson)
+		let out = List[U8].WithCapacity(metaBytes.Len() + bodyBytes.Len() + 16)
+		AppendProtoBytesField(out, 2u64, metaBytes.AsSlice())
+		AppendProtoBytesField(out, 3u64, bodyBytes.AsSlice())
+		out
+	}
+
+	/// Decodes a Nacos 2.x `Payload` from raw Protobuf bytes enforcing `limits.maxConfigBytes`.
+	pub fun DecodeProtobuf(data: List[U8], limits: RegistryLimits) -> NacosGrpcPayload ! RegistryError {
+		try limits.Validate()
+		if data.Len() > limits.maxConfigBytes {
+			return .Err(RegistryError.LimitExceeded("nacos grpc: payload exceeds maxConfigBytes"))
+		}
+		let slice = data.AsSlice()
+		var pos: I64 = 0
+		var meta = NacosGrpcMetadata{ msgType: "" }
+		var body = ""
+		for pos < slice.Len() {
+			let tagPair = try ReadProtoVarint(slice, pos)
+			let fieldNum = tagPair.0 >> 3
+			let wireType = tagPair.0 & 7u64
+			pos = tagPair.1
+			if fieldNum == 2u64 && wireType == 2u64 {
+				let mp = try ReadProtoLengthDelimited(slice, pos, limits.maxConfigBytes)
+				meta = try DecodeMetadataProto(mp.0, limits.maxConfigBytes)
+				pos = mp.1
+			} else if fieldNum == 3u64 && wireType == 2u64 {
+				let bp = try ReadProtoLengthDelimited(slice, pos, limits.maxConfigBytes)
+				body = try DecodeAnyBodyProto(bp.0, limits.maxConfigBytes)
+				pos = bp.1
+			} else {
+				pos = try SkipProtoField(slice, pos, wireType, limits.maxConfigBytes)
+			}
+		}
+		if meta.msgType.Len() == 0 {
+			return .Err(RegistryError.Parse("nacos grpc: payload missing metadata.type"))
+		}
+		.Ok(NacosGrpcPayload{ metadata: meta; bodyJson: body })
+	}
+
+	/// Wraps the encoded Protobuf `Payload` in a standard 5-byte gRPC message frame via `lin-community/grpc`.
+	pub fun EncodeGrpcFrame(self) -> List[U8] {
+		grpc.EncodeGrpcMessage(self.EncodeProtobuf())
+	}
+
+	/// Decodes a 5-byte gRPC length-prefixed frame via `lin-community/grpc` and parses the inner `Payload`.
+	pub fun DecodeGrpcFrame(frame: List[U8], limits: RegistryLimits) -> NacosGrpcPayload ! RegistryError {
+		try limits.Validate()
+		let decoded = match grpc.DecodeGrpcFrame(frame, limits.maxConfigBytes) {
+			.Ok(pair) => pair.0
+			.Err(e) => {
+				if e.status == .ResourceExhausted {
+					return .Err(RegistryError.LimitExceeded("nacos grpc: frame exceeds limit: " + e.ToString()))
+				}
+				return .Err(RegistryError.Parse("nacos grpc: invalid gRPC frame: " + e.ToString()))
+			}
+		}
+		if decoded.compressed {
+			return .Err(RegistryError.Parse("nacos grpc: compressed gRPC frames are not supported"))
+		}
+		NacosGrpcPayload.DecodeProtobuf(decoded.data, limits)
+	}
+}
+
+// ============================================================================
+// Typed Nacos 2.x gRPC Request & Push Notification Models
+// ============================================================================
+
+/// Nacos 2.x `ServerCheckRequest` (initial gRPC connection handshake).
+pub struct ServerCheckRequest {
+	pub requestId: String = "1"
+}
+
+/// Nacos 2.x `HealthCheckRequest` (periodic gRPC keepalive probe).
+pub struct HealthCheckRequest {
+	pub requestId: String = ""
+}
+
+/// Nacos 2.x server-pushed `ConfigChangeNotifyRequest`.
+pub struct ConfigChangeNotifyRequest {
+	pub requestId: String = ""
+	pub dataId: String
+	pub group: String
+	pub tenant: String = ""
+}
+
+/// Nacos 2.x server-pushed `NotifySubscriberRequest` carrying updated service instances.
+pub struct NotifySubscriberRequest {
+	pub requestId: String = ""
+	pub namespace: String
+	pub groupName: String
+	pub serviceName: String
+	pub instances: List[ServiceInstance]
+}
+
+/// Nacos 2.x `InstanceRequest` (`"registerInstance"` or `"deregisterInstance"`).
+pub struct InstanceRequest {
+	pub requestId: String = ""
+	pub namespace: String
+	pub groupName: String
+	pub serviceName: String
+	pub action: String = "registerInstance"
+	pub instance: ServiceInstance
+}
+
+/// Nacos 2.x `SubscribeServiceRequest` (`subscribe = true` or `false`).
+pub struct SubscribeServiceRequest {
+	pub requestId: String = ""
+	pub namespace: String
+	pub groupName: String
+	pub serviceName: String
+	pub subscribe: Bool = true
+	pub clusters: String = ""
+}
+
+/// Event decoded by `NacosGrpcSession.HandleServerPushFrame`, paired with the ACK gRPC frame to send back.
+pub enum ServerPushEvent {
+	ConfigChanged(ConfigChangeNotifyRequest, List[U8])
+	ServiceChanged(NotifySubscriberRequest, List[U8])
+	ClientDetection(String, List[U8])
+}
+
+/// Lifecycle state of a Nacos 2.x gRPC bidirectional push session.
+pub enum GrpcSessionState {
+	Disconnected
+	Connected
+	Reconnecting
+	Closed
+}
+
+fun ParseStrictGrpcJson(raw: String) -> json.Value ! RegistryError {
+	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 32 }
+	match json.ParseWith(raw, opts) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(RegistryError.Parse("nacos grpc: invalid JSON body: " + e.ToString()))
+	}
+}
+
+fun EncodeInstanceJsonObj(inst: ServiceInstance) -> json.Value {
+	let m: Map[String, json.Value] = [:]
+	m.Set("ip", .Str(inst.ip))
+	m.Set("port", .Int(inst.port))
+	m.Set("weight", .Float(inst.weight))
+	m.Set("healthy", .Bool(inst.healthy))
+	m.Set("ephemeral", .Bool(true))
+	if inst.metadata.Len() > 0 {
+		let mm: Map[String, json.Value] = [:]
+		for k, v in inst.metadata {
+			mm.Set(k, .Str(v))
+		}
+		m.Set("metadata", .Obj(mm))
+	}
+	.Obj(m)
+}
+
+fun ParseInstancesFromJson(arrVal: List[json.Value], maxInstances: I64) -> List[ServiceInstance] ! RegistryError {
+	if arrVal.Len() > maxInstances {
+		return .Err(RegistryError.LimitExceeded("nacos grpc: subscriber push exceeds maxInstances"))
+	}
+	let out = List[ServiceInstance].WithCapacity(arrVal.Len())
+	for item in arrVal {
+		let ip = item.GetStr("ip") ?? ""
+		let port = item.GetInt("port") ?? 0
+		if ip.Len() == 0 || port < 1 || port > 65535 {
+			return .Err(RegistryError.Parse("nacos grpc: invalid service instance ip/port"))
+		}
+		let weight = item.GetFloat("weight") ?? 1.0
+		let healthy = item.GetBool("healthy") ?? true
+		let meta: Map[String, String] = [:]
+		if let .Some(mo) = item.GetObj("metadata") {
+			for k, v in mo {
+				if let .Some(s) = v.AsStr() {
+					meta.Set(k, s)
+				}
+			}
+		}
+		out.Push(ServiceInstance{
+			ip: ip
+			port: port
+			weight: weight
+			healthy: healthy
+			metadata: meta
+		})
+	}
+	.Ok(out)
+}
+
+fun BuildAckResponseFrame(respType: String, requestId: String, clientIp: String) -> List[U8] {
+	let m: Map[String, json.Value] = [:]
+	m.Set("resultCode", .Int(200))
+	m.Set("errorCode", .Int(0))
+	m.Set("success", .Bool(true))
+	if requestId.Len() > 0 {
+		m.Set("requestId", .Str(requestId))
+	}
+	let payload = NacosGrpcPayload{
+		metadata: NacosGrpcMetadata{ msgType: respType; clientIp: clientIp }
+		bodyJson: json.Value.Obj(m).Stringify()
+	}
+	payload.EncodeGrpcFrame()
+}
+
+/// Sans-IO Nacos 2.x gRPC client protocol state machine for unary RPCs and `/BiRequestStream/requestBiStream` push.
+pub struct NacosGrpcSession {
+	pub clientIp: String
+	pub limits: RegistryLimits
+	pub state: GrpcSessionState
+	pub connectionId: String
+	pub reconnectCount: I64
+	nextReqId: I64
+}
+
+def NacosGrpcSession {
+	/// Initializes a new disconnected `NacosGrpcSession`.
+	pub fun New(clientIp: String, limits: RegistryLimits) -> NacosGrpcSession ! RegistryError {
+		try limits.Validate()
+		.Ok(NacosGrpcSession{
+			clientIp: if clientIp.Len() > 0 {
+				clientIp
+			} else {
+				"127.0.0.1"
+			}
+			limits: limits
+			state: .Disconnected
+			connectionId: ""
+			reconnectCount: 0
+			nextReqId: 1
+		})
+	}
+
+	fun NextRequestId(var self) -> String {
+		let id = self.nextReqId.ToString()
+		self.nextReqId += 1
+		id
+	}
+
+	/// Builds gRPC call `Metadata` headers (`nacos-connection-id`, `x-client-ip`) for HTTP/2 requests.
+	pub fun BuildGrpcCallHeaders(self) -> grpc.Metadata {
+		var md = grpc.Metadata.New()
+		md.Set("x-client-ip", self.clientIp)
+		if self.connectionId.Len() > 0 {
+			md.Set("nacos-connection-id", self.connectionId)
+		}
+		md
+	}
+
+	/// Encodes a `ServerCheckRequest` gRPC frame to establish a Nacos 2.x connection ID.
+	pub fun BuildServerCheckFrame(var self) -> List[U8] {
+		let reqId = self.NextRequestId()
+		let m: Map[String, json.Value] = [:]
+		m.Set("requestId", .Str(reqId))
+		let p = NacosGrpcPayload{
+			metadata: NacosGrpcMetadata{ msgType: "ServerCheckRequest"; clientIp: self.clientIp }
+			bodyJson: json.Value.Obj(m).Stringify()
+		}
+		p.EncodeGrpcFrame()
+	}
+
+	/// Processes a `ServerCheckResponse` gRPC frame, storing `connectionId` and transitioning to `.Connected`.
+	pub fun OnServerCheckResponse(var self, frame: List[U8]) -> String ! RegistryError {
+		let payload = try NacosGrpcPayload.DecodeGrpcFrame(frame, self.limits)
+		let obj = try ParseStrictGrpcJson(payload.bodyJson)
+		let connId = match obj.GetStr("connectionId") {
+			.Some(s) => s
+			.None => return .Err(RegistryError.Parse("nacos grpc: ServerCheckResponse missing connectionId"))
+		}
+		if connId.Len() == 0 {
+			return .Err(RegistryError.Parse("nacos grpc: empty connectionId in ServerCheckResponse"))
+		}
+		self.connectionId = connId
+		self.state = .Connected
+		.Ok(connId)
+	}
+
+	/// Encodes a `HealthCheckRequest` gRPC frame for connection keepalive.
+	pub fun BuildHealthCheckFrame(var self) -> List[U8] {
+		let reqId = self.NextRequestId()
+		let m: Map[String, json.Value] = [:]
+		m.Set("requestId", .Str(reqId))
+		let p = NacosGrpcPayload{
+			metadata: NacosGrpcMetadata{ msgType: "HealthCheckRequest"; clientIp: self.clientIp }
+			bodyJson: json.Value.Obj(m).Stringify()
+		}
+		p.EncodeGrpcFrame()
+	}
+
+	/// Encodes an `InstanceRequest` (`registerInstance` / `deregisterInstance`) gRPC frame.
+	pub fun BuildInstanceFrame(var self, req: InstanceRequest) -> List[U8] ! RegistryError {
+		if req.serviceName.Len() == 0 || req.instance.ip.Len() == 0 || req.instance.port < 1 ||
+				req.instance.port > 65535 {
+			return .Err(RegistryError.InvalidName("nacos grpc: invalid serviceName or instance ip/port"))
+		}
+		let reqId = if req.requestId.Len() > 0 {
+			req.requestId
+		} else {
+			self.NextRequestId()
+		}
+		let m: Map[String, json.Value] = [:]
+		m.Set("requestId", .Str(reqId))
+		m.Set("namespace", .Str(req.namespace))
+		m.Set("groupName", .Str(req.groupName))
+		m.Set("serviceName", .Str(req.serviceName))
+		m.Set("type", .Str(req.action))
+		m.Set("instance", EncodeInstanceJsonObj(req.instance))
+		let p = NacosGrpcPayload{
+			metadata: NacosGrpcMetadata{ msgType: "InstanceRequest"; clientIp: self.clientIp }
+			bodyJson: json.Value.Obj(m).Stringify()
+		}
+		.Ok(p.EncodeGrpcFrame())
+	}
+
+	/// Encodes a `SubscribeServiceRequest` gRPC frame.
+	pub fun BuildSubscribeFrame(var self, req: SubscribeServiceRequest) -> List[U8] ! RegistryError {
+		if req.serviceName.Len() == 0 {
+			return .Err(RegistryError.InvalidName("nacos grpc: SubscribeServiceRequest serviceName must not be empty"))
+		}
+		let reqId = if req.requestId.Len() > 0 {
+			req.requestId
+		} else {
+			self.NextRequestId()
+		}
+		let m: Map[String, json.Value] = [:]
+		m.Set("requestId", .Str(reqId))
+		m.Set("namespace", .Str(req.namespace))
+		m.Set("groupName", .Str(req.groupName))
+		m.Set("serviceName", .Str(req.serviceName))
+		m.Set("subscribe", .Bool(req.subscribe))
+		m.Set("clusters", .Str(req.clusters))
+		let p = NacosGrpcPayload{
+			metadata: NacosGrpcMetadata{ msgType: "SubscribeServiceRequest"; clientIp: self.clientIp }
+			bodyJson: json.Value.Obj(m).Stringify()
+		}
+		.Ok(p.EncodeGrpcFrame())
+	}
+
+	/// Decodes a server-pushed bidirectional gRPC frame (`ConfigChangeNotifyRequest`,
+	/// `NotifySubscriberRequest`, or `ClientDetectionRequest`) and produces the matching ACK gRPC frame.
+	pub fun HandleServerPushFrame(self, frame: List[U8]) -> ServerPushEvent ! RegistryError {
+		let payload = try NacosGrpcPayload.DecodeGrpcFrame(frame, self.limits)
+		let obj = try ParseStrictGrpcJson(payload.bodyJson)
+		let reqId = obj.GetStr("requestId") ?? ""
+		match payload.metadata.msgType {
+			"ConfigChangeNotifyRequest" => {
+				let dataId = obj.GetStr("dataId") ?? ""
+				let group = obj.GetStr("group") ?? "DEFAULT_GROUP"
+				let tenant = obj.GetStr("tenant") ?? ""
+				if dataId.Len() == 0 {
+					return .Err(RegistryError.Parse("nacos grpc: ConfigChangeNotifyRequest missing dataId"))
+				}
+				let ack = BuildAckResponseFrame("ConfigChangeNotifyResponse", reqId, self.clientIp)
+				.Ok(.ConfigChanged(
+					ConfigChangeNotifyRequest{
+						requestId: reqId
+						dataId: dataId
+						group: group
+						tenant: tenant
+					},
+					ack,
+				))
+			}
+			"NotifySubscriberRequest" => {
+				let ns = obj.GetStr("namespace") ?? "public"
+				let grp = obj.GetStr("groupName") ?? "DEFAULT_GROUP"
+				let svc = obj.GetStr("serviceName") ?? ""
+				if svc.Len() == 0 {
+					return .Err(RegistryError.Parse("nacos grpc: NotifySubscriberRequest missing serviceName"))
+				}
+				var insts: List[ServiceInstance] = []
+				if let .Some(si) = obj.Get("serviceInfo") {
+					if let .Some(hosts) = si.GetArr("hosts") {
+						insts = try ParseInstancesFromJson(hosts, self.limits.maxInstances)
+					}
+				} else if let .Some(hosts) = obj.GetArr("hosts") {
+					insts = try ParseInstancesFromJson(hosts, self.limits.maxInstances)
+				}
+				let ack = BuildAckResponseFrame("NotifySubscriberResponse", reqId, self.clientIp)
+				.Ok(.ServiceChanged(
+					NotifySubscriberRequest{
+						requestId: reqId
+						namespace: ns
+						groupName: grp
+						serviceName: svc
+						instances: insts
+					},
+					ack,
+				))
+			}
+			"ClientDetectionRequest" => {
+				let ack = BuildAckResponseFrame("ClientDetectionResponse", reqId, self.clientIp)
+				.Ok(.ClientDetection(reqId, ack))
+			}
+			other => .Err(RegistryError.Parse("nacos grpc: unsupported server push type: " + other))
+		}
+	}
+
+	/// Transitions to `.Reconnecting`, clears stale `connectionId`, and increments `reconnectCount`.
+	pub fun OnDisconnect(var self) {
+		self.connectionId = ""
+		self.state = .Reconnecting
+		self.reconnectCount += 1
+	}
+
+	/// Marks the gRPC session permanently `.Closed`.
+	pub fun Close(var self) {
+		self.connectionId = ""
+		self.state = .Closed
+	}
+}

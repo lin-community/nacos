@@ -1,0 +1,234 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.sync
+import std.testing
+import std.time
+
+@Test
+fun TestNacosGrpcPayloadAndBidirectionalPushStateMachine(t: ^testing.Test) {
+	var sess = match NacosGrpcSession.New("10.0.0.12", RegistryLimits.Default()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("NacosGrpcSession.New failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(sess.state == .Disconnected)
+
+	// 1. ServerCheckRequest -> ServerCheckResponse establishes connectionId and headers.
+	let checkFrame = sess.BuildServerCheckFrame()
+	let decodedCheck = match NacosGrpcPayload.DecodeGrpcFrame(checkFrame, RegistryLimits.Default()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Decode ServerCheckRequest failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(decodedCheck.metadata.msgType, "ServerCheckRequest")
+	t.Equal(decodedCheck.metadata.clientIp, "10.0.0.12")
+
+	let serverCheckResp = NacosGrpcPayload{
+		metadata: NacosGrpcMetadata{ msgType: "ServerCheckResponse" }
+		bodyJson: #"{"connectionId":"conn-9848-abc","resultCode":200}"#
+	}.EncodeGrpcFrame()
+	let connId = match sess.OnServerCheckResponse(serverCheckResp) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail("OnServerCheckResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(connId, "conn-9848-abc")
+	t.Assert(sess.state == .Connected)
+	let md = sess.BuildGrpcCallHeaders()
+	t.Equal(md.Get("nacos-connection-id") ?? "", "conn-9848-abc")
+
+	// 2. HealthCheckRequest, InstanceRequest, and SubscribeServiceRequest frames round-trip cleanly.
+	let hcFrame = sess.BuildHealthCheckFrame()
+	let hcDecoded = match NacosGrpcPayload.DecodeGrpcFrame(hcFrame, RegistryLimits.Default()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Decode HealthCheckRequest failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(hcDecoded.metadata.msgType, "HealthCheckRequest")
+
+	let instFrame = match sess.BuildInstanceFrame(InstanceRequest{
+		namespace: "public"
+		groupName: "DEFAULT_GROUP"
+		serviceName: "orders-svc"
+		action: "registerInstance"
+		instance: ServiceInstance{
+			ip: "10.0.0.12"
+			port: 8080
+			weight: 2.0
+			healthy: true
+		}
+	}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("BuildInstanceFrame failed: " + e.ToString())
+			return
+		}
+	}
+	let instDecoded = match NacosGrpcPayload.DecodeGrpcFrame(instFrame, RegistryLimits.Default()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Decode InstanceRequest failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(instDecoded.metadata.msgType, "InstanceRequest")
+	t.Assert(instDecoded.bodyJson.Contains("orders-svc"))
+
+	let subFrame = match sess.BuildSubscribeFrame(SubscribeServiceRequest{
+		namespace: "public"
+		groupName: "DEFAULT_GROUP"
+		serviceName: "orders-svc"
+		subscribe: true
+		clusters: "DEFAULT"
+	}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("BuildSubscribeFrame failed: " + e.ToString())
+			return
+		}
+	}
+	let subDecoded = match NacosGrpcPayload.DecodeGrpcFrame(subFrame, RegistryLimits.Default()) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Decode SubscribeServiceRequest failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(subDecoded.metadata.msgType, "SubscribeServiceRequest")
+
+	// 3. Server push: ConfigChangeNotifyRequest -> returns event + ACK frame.
+	let cfgPush = NacosGrpcPayload{
+		metadata: NacosGrpcMetadata{ msgType: "ConfigChangeNotifyRequest" }
+		bodyJson: #"{"requestId":"srv-1","dataId":"app.yaml","group":"DEFAULT_GROUP","tenant":"prod"}"#
+	}.EncodeGrpcFrame()
+	match sess.HandleServerPushFrame(cfgPush) {
+		.Ok(.ConfigChanged(req, ackFrame)) => {
+			t.Equal(req.dataId, "app.yaml")
+			t.Equal(req.tenant, "prod")
+			let ack = match NacosGrpcPayload.DecodeGrpcFrame(ackFrame, RegistryLimits.Default()) {
+				.Ok(p) => p
+				.Err(_) => return
+			}
+			t.Equal(ack.metadata.msgType, "ConfigChangeNotifyResponse")
+		}
+		_ => t.Fail("expected ConfigChanged push event")
+	}
+
+	// 4. Server push: NotifySubscriberRequest -> decodes updated instances + ACK frame.
+	let svcPush = NacosGrpcPayload{
+		metadata: NacosGrpcMetadata{ msgType: "NotifySubscriberRequest" }
+		bodyJson: #"{"requestId":"srv-2","namespace":"public","groupName":"DEFAULT_GROUP","serviceName":"orders-svc","serviceInfo":{"hosts":[{"ip":"10.0.1.5","port":9000,"weight":1.5,"healthy":true}]}}"#
+	}.EncodeGrpcFrame()
+	match sess.HandleServerPushFrame(svcPush) {
+		.Ok(.ServiceChanged(req, ackFrame)) => {
+			t.Equal(req.serviceName, "orders-svc")
+			t.Equal(req.instances.Len(), 1)
+			t.Equal(req.instances[0].Endpoint(), "10.0.1.5:9000")
+			let ack = match NacosGrpcPayload.DecodeGrpcFrame(ackFrame, RegistryLimits.Default()) {
+				.Ok(p) => p
+				.Err(_) => return
+			}
+			t.Equal(ack.metadata.msgType, "NotifySubscriberResponse")
+		}
+		_ => t.Fail("expected ServiceChanged push event")
+	}
+
+	// 5. Oversize gRPC frame is rejected with LimitExceeded; Disconnect transitions to Reconnecting.
+	var tinyLimits = RegistryLimits.Default()
+	tinyLimits.maxConfigBytes = 8
+	match NacosGrpcPayload.DecodeGrpcFrame(svcPush, tinyLimits) {
+		.Ok(_) => t.Fail("expected LimitExceeded for oversize gRPC push")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+	sess.OnDisconnect()
+	t.Assert(sess.state == .Reconnecting)
+	t.Equal(sess.reconnectCount, 1)
+	t.Equal(sess.connectionId, "")
+}
+
+@Test
+fun TestHeartbeatManagerBackoffReconnectAndGracefulStop(t: ^testing.Test) {
+	// 1. Deterministic jittered backoff bounds.
+	var attempt: I64 = 0
+	for attempt < 6 {
+		let d = ComputeJitteredBackoffMs(attempt, 50, 1000, 20, attempt * 7 + 3)
+		t.Assert(d >= 1 && d <= 1000)
+		attempt += 1
+	}
+
+	// 2. Live background HeartbeatManager under --race: fail twice -> trigger reconnect -> recover -> Stop().
+	let cfg = HeartbeatConfig{
+		intervalMs: 10
+		initialBackoffMs: 10
+		maxBackoffMs: 40
+		jitterPercent: 10
+		maxConsecutiveFailuresBeforeReconnect: 2
+	}
+	let mgr = match HeartbeatManager.New(cfg) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("HeartbeatManager.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	let failCounter = sync.RwLock[I64].New(0)
+	let reconnected = sync.RwLock[Bool].New(false)
+
+	match mgr.Start(
+		=> {
+			var g = failCounter.Write()
+			let cur = *g.Get()
+			*g.Get() = cur + 1
+			g.Unlock()
+			if cur < 2 {
+				return .Err(RegistryError.Io("simulated transient drop"))
+			}
+			.Ok(.())
+		},
+		=> {
+			var g = reconnected.Write()
+			*g.Get() = true
+			g.Unlock()
+			.Ok(.())
+		},
+	) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("HeartbeatManager.Start failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Wait up to 800ms for reconnect + at least 2 successful beats.
+	let deadline = time.NowNanos() + 800000000
+	for time.NowNanos() < deadline {
+		let st = mgr.Stats()
+		if st.reconnectTriggers >= 1 && st.ticksSucceeded >= 2 {
+			break
+		}
+		time.SleepMillis(10)
+	}
+
+	mgr.Stop()
+	// Idempotent second Stop().
+	mgr.Stop()
+
+	let finalStats = mgr.Stats()
+	t.Assert(finalStats.state == .Stopped)
+	t.Assert(!mgr.IsRunning())
+	t.Assert(finalStats.reconnectTriggers >= 1)
+	t.Assert(finalStats.ticksSucceeded >= 2)
+	var rg = reconnected.Read()
+	let didReconnect = *rg.Get()
+	rg.Unlock()
+	t.Assert(didReconnect)
+}

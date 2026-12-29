@@ -1,0 +1,279 @@
+//! Thread-safe background `HeartbeatManager` with jittered exponential backoff,
+//! reconnect state tracking, and deterministic graceful `Stop()`.
+
+import std.sync
+import std.time
+
+/// Configuration for the background `HeartbeatManager`.
+pub struct HeartbeatConfig {
+	/// Nominal interval between successful heartbeats in milliseconds (default `5000`).
+	pub intervalMs: I64 = 5000
+	/// Initial retry delay after a failed heartbeat in milliseconds (default `100`).
+	pub initialBackoffMs: I64 = 100
+	/// Maximum retry backoff cap in milliseconds (default `5000`).
+	pub maxBackoffMs: I64 = 5000
+	/// Symmetric jitter percentage (`0..50`, default `20`).
+	pub jitterPercent: I64 = 20
+	/// Consecutive failures before transitioning to `.Reconnecting` and invoking `onReconnect`.
+	pub maxConsecutiveFailuresBeforeReconnect: I64 = 3
+}
+
+def HeartbeatConfig {
+	/// Returns default production heartbeat settings.
+	pub fun Default() -> HeartbeatConfig {
+		HeartbeatConfig{}
+	}
+
+	/// Validates that intervals, backoff bounds, and jitter percentage are sound.
+	pub fun Validate(self) -> Unit ! RegistryError {
+		if self.intervalMs <= 0 {
+			return .Err(RegistryError.InvalidConfig("heartbeat intervalMs must be > 0"))
+		}
+		if self.initialBackoffMs <= 0 || self.maxBackoffMs < self.initialBackoffMs {
+			return .Err(RegistryError.InvalidConfig("heartbeat backoff bounds are invalid"))
+		}
+		if self.jitterPercent < 0 || self.jitterPercent > 50 {
+			return .Err(RegistryError.InvalidConfig("heartbeat jitterPercent must be in 0..50"))
+		}
+		if self.maxConsecutiveFailuresBeforeReconnect <= 0 {
+			return .Err(RegistryError.InvalidConfig("maxConsecutiveFailuresBeforeReconnect must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Lifecycle state of `HeartbeatManager`.
+pub enum HeartbeatState {
+	Idle
+	Running
+	Reconnecting
+	Stopped
+}
+
+/// Point-in-time snapshot of `HeartbeatManager` counters and state.
+pub struct HeartbeatStats {
+	pub state: HeartbeatState = .Idle
+	pub ticksSucceeded: I64 = 0
+	pub ticksFailed: I64 = 0
+	pub consecutiveFailures: I64 = 0
+	pub reconnectTriggers: I64 = 0
+	pub lastError: String = ""
+}
+
+/// Computes deterministic jittered exponential backoff in milliseconds, guarded against overflow.
+pub fun ComputeJitteredBackoffMs(attempt: I64, initialMs: I64, maxMs: I64, jitterPercent: I64, seed: I64) -> I64 {
+	var base = if initialMs < 1 { 1 } else { initialMs }
+	let cap = if maxMs < base { base } else { maxMs }
+	var shift = if attempt < 0 { 0 } else { attempt }
+	if shift > 20 {
+		shift = 20
+	}
+	var i: I64 = 0
+	for i < shift {
+		if base >= cap / 2 {
+			base = cap
+			break
+		}
+		base *= 2
+		i += 1
+	}
+	if base > cap {
+		base = cap
+	}
+	let jp = if jitterPercent < 0 {
+		0
+	} else if jitterPercent > 50 {
+		50
+	} else {
+		jitterPercent
+	}
+	if jp == 0 {
+		return base
+	}
+	// Deterministic LCG hash on seed for symmetric [-jp%, +jp%] jitter.
+	let mixed = seed * 1103515245 + 12345 & 0x7FFFFFFF
+	let span = jp * 2 + 1
+	let offsetPct = mixed % span - jp
+	let delta = base * offsetPct / 100
+	let result = base + delta
+	if result < 1 {
+		1
+	} else if result > cap {
+		cap
+	} else {
+		result
+	}
+}
+
+struct HeartbeatInner {
+	stats: HeartbeatStats
+	stopCh: ?Channel[Bool]
+	worker: ?Task[Bool]
+}
+
+/// Thread-safe background heartbeat & watch keepalive loop with graceful `Stop()`.
+pub struct HeartbeatManager {
+	config: HeartbeatConfig
+	inner: sync.RwLock[HeartbeatInner]
+}
+
+fun SleepOrStop(stopCh: Channel[Bool], totalMs: I64) -> Bool {
+	let start = time.NowNanos()
+	let stepMs: I64 = 5
+	for true {
+		match stopCh.TryRecv() {
+			.Ok(_) | .Closed => return true
+			.Empty => {}
+		}
+		let elapsedMs = time.ElapsedNanos(start) / 1000000
+		let left = totalMs - elapsedMs
+		if left <= 0 {
+			return false
+		}
+		let sleepFor = if left < stepMs { left } else { stepMs }
+		time.SleepMillis(sleepFor)
+	}
+	false
+}
+
+def HeartbeatManager {
+	/// Constructs a validated `HeartbeatManager` in `.Idle` state.
+	pub fun New(cfg: HeartbeatConfig) -> HeartbeatManager ! RegistryError {
+		try cfg.Validate()
+		let init = HeartbeatInner{ stats: HeartbeatStats{}; stopCh: .None; worker: .None }
+		.Ok(HeartbeatManager{ config: cfg; inner: sync.RwLock[HeartbeatInner].New(init) })
+	}
+
+	/// Returns a thread-safe snapshot of current heartbeat counters and reconnect state.
+	pub fun Stats(self) -> HeartbeatStats {
+		var guard = self.inner.Read()
+		let snap = guard.Get().stats
+		guard.Unlock()
+		snap
+	}
+
+	/// Returns `true` while the background heartbeat loop is active (`.Running` or `.Reconnecting`).
+	pub fun IsRunning(self) -> Bool {
+		let st = self.Stats().state
+		st == .Running || st == .Reconnecting
+	}
+
+	/// Starts the background heartbeat loop invoking `onBeat` periodically and `onReconnect`
+	/// whenever consecutive failures reach `config.maxConsecutiveFailuresBeforeReconnect`.
+	pub fun Start(
+		self,
+		onBeat: () -> Unit ! RegistryError,
+		onReconnect: () -> Unit ! RegistryError,
+	) -> Unit ! RegistryError {
+		var guard = self.inner.Write()
+		let st = guard.Get()
+		if st.worker.IsSome() {
+			guard.Unlock()
+			return .Err(RegistryError.InvalidConfig("heartbeat manager is already running"))
+		}
+		let stopCh = Channel[Bool].New(1)
+		st.stats.state = .Running
+		st.stopCh = .Some(stopCh)
+
+		let cfg = self.config
+		let lockRef = self.inner
+		let task = spawn {
+			var seed: I64 = 17
+			for true {
+				match stopCh.TryRecv() {
+					.Ok(_) | .Closed => break
+					.Empty => {}
+				}
+				var delayMs = cfg.intervalMs
+				match onBeat() {
+					.Ok(_) => {
+						var wg = lockRef.Write()
+						let cur = wg.Get()
+						cur.stats.ticksSucceeded += 1
+						cur.stats.consecutiveFailures = 0
+						cur.stats.lastError = ""
+						cur.stats.state = .Running
+						wg.Unlock()
+					}
+					.Err(err) => {
+						var triggerReconnect = false
+						var failures: I64 = 0
+						var wg = lockRef.Write()
+						let cur = wg.Get()
+						cur.stats.ticksFailed += 1
+						cur.stats.consecutiveFailures += 1
+						cur.stats.lastError = err.ToString()
+						failures = cur.stats.consecutiveFailures
+						if failures >= cfg.maxConsecutiveFailuresBeforeReconnect {
+							cur.stats.state = .Reconnecting
+							cur.stats.reconnectTriggers += 1
+							triggerReconnect = true
+						}
+						wg.Unlock()
+
+						if triggerReconnect {
+							match onReconnect() {
+								.Ok(_) => {
+									var rg = lockRef.Write()
+									let rc = rg.Get()
+									rc.stats.consecutiveFailures = 0
+									rc.stats.state = .Running
+									rg.Unlock()
+								}
+								.Err(re) => {
+									var rg = lockRef.Write()
+									rg.Get().stats.lastError = re.ToString()
+									rg.Unlock()
+								}
+							}
+						}
+						seed += 1
+						delayMs = ComputeJitteredBackoffMs(
+							failures - 1,
+							cfg.initialBackoffMs,
+							cfg.maxBackoffMs,
+							cfg.jitterPercent,
+							seed,
+						)
+					}
+				}
+				if SleepOrStop(stopCh, delayMs) {
+					break
+				}
+			}
+			var fg = lockRef.Write()
+			fg.Get().stats.state = .Stopped
+			fg.Unlock()
+			true
+		}
+
+		st.worker = .Some(task)
+		guard.Unlock()
+		.Ok(.())
+	}
+
+	/// Signals the background heartbeat goroutine to stop and waits for clean termination (idempotent).
+	pub fun Stop(self) {
+		var stopChOpt: ?Channel[Bool] = .None
+		var workerOpt: ?Task[Bool] = .None
+		var guard = self.inner.Write()
+		let st = guard.Get()
+		stopChOpt = st.stopCh
+		workerOpt = st.worker
+		st.stopCh = .None
+		st.worker = .None
+		if workerOpt.IsNone() {
+			st.stats.state = .Stopped
+		}
+		guard.Unlock()
+
+		if let .Some(ch0) = stopChOpt {
+			var ch = ch0
+			_ = ch.TrySend(true)
+			ch.Close()
+		}
+		if let .Some(task) = workerOpt {
+			_ = task.Join()
+		}
+	}
+}

@@ -1,13 +1,26 @@
+[English](README.md) | 简体中文
+
 # nacos
 
-纯 Lin 实现的 **Nacos v2 HTTP OpenAPI** 与 **Consul HTTP API v1** 客户端，基于 [`grove`](https://github.com/lin-community/grove) 与 [`resilience`](https://github.com/lin-community/resilience) 构建。
+纯 Lin 实现的 **Nacos 2.x（HTTP OpenAPI + gRPC 9848 双向推送编解码与后台 `HeartbeatManager`）** 与 **Consul HTTP API v1** 客户端，基于 [`grove`](https://github.com/lin-community/grove)、[`grpc`](https://github.com/lin-community/grpc) 与 [`resilience`](https://github.com/lin-community/resilience) 构建。
 
 - Lin 官方仓库：<https://github.com/linlang-dev/lin>
 - 开源协议：Apache-2.0
-- 最低兼容版本：`Lin >= 0.20.0`（已在 `0.20.2` 验证）
+- 最低兼容版本：`Lin >= 0.22.0`
+
+## 环境要求
+
+- Lin `>= 0.22.0`
+- 纯 Lin 依赖：`grove >=0.7.0`（`features = ["http"]`）、`"lin-community/grpc" = ">=0.2.3"`、`"lin-community/resilience" = ">=0.1.0"`
 
 ## 功能特性
 
+- **Nacos 2.x gRPC（端口 9848）双向推送（`NacosGrpcSession`、`NacosGrpcPayload`）**：
+  - 基于 `lin-community/grpc >=0.2.3` 实现 `NacosGrpcMetadata` / `NacosGrpcPayload` Protobuf 与 5 字节 gRPC 帧封装，覆盖 `ServerCheckRequest`、`HealthCheckRequest`、`ConfigChangeNotifyRequest`、`NotifySubscriberRequest`、`InstanceRequest` 与 `SubscribeServiceRequest`。
+  - 内置双向推送状态机（`GrpcSessionState`：`Disconnected -> Connected -> Reconnecting -> Closed`）、强类型 `ServerPushEvent`（`ConfigChanged`、`ServiceChanged`、`ClientDetection`）、自动 ACK 帧生成以及 `maxConfigBytes` / `maxInstances` 上限校验。
+  - 导出常量：`NACOS_GRPC_DEFAULT_PORT`（`9848`）、`NACOS_GRPC_REQUEST_PATH`（`/Request/request`）、`NACOS_GRPC_BI_STREAM_PATH`（`/BiRequestStream/requestBiStream`）。
+- **后台 `HeartbeatManager`**：
+  - 线程安全（`std.sync.RwLock`）的自动心跳与监听保活循环，内置带抖动指数退避（`ComputeJitteredBackoffMs`）、`HeartbeatStats` 统计、自动触发 `.Reconnecting` 与确定性优雅停止 `Stop()`。
 - **Nacos v2 OpenAPI（`NacosClient`）**：
   - 配置中心：`GetConfig`、`PublishConfig`、`RemoveConfig`，以及基于 MD5 的长轮询 `WatchConfigOnce`
   - 服务发现：`RegisterInstance`、`DeregisterInstance`、`Heartbeat`、`ListHealthyInstances` 以及加权轮询挑选 `SelectHealthyInstance`
@@ -30,7 +43,7 @@
 
 ```toml
 [dependencies]
-"lin-community/nacos" = ">=0.1.0"
+"lin-community/nacos" = "0.1.2"
 ```
 
 ## 快速开始
@@ -101,14 +114,14 @@ fun ExampleConsul() {
 
 ## 已知限制（Known Limitations）
 
-- 实现 Nacos **HTTP v2 OpenAPI** 子集（以及用于 HTTP 长轮询/心跳/登录的 `/v1/auth/login`、`/v1/cs/configs/listener`、`/v1/ns/instance/beat` 兼容端点），暂不含 Nacos gRPC 双向推送流。
+- Nacos 2.x gRPC（9848）提供线协议编解码、双向推送会话状态机、ACK 帧生成与后台 `HeartbeatManager`；实时配置/服务/登录/长轮询请求通过 HTTP v2 OpenAPI 端点完成。
 - Consul 支持 KV（`Get`/`Put`/`Delete`）及服务注册与健康检查查询，暂不含 blocking query 长监听与 session 锁。
 - 不含内置服务端与 Raft 共识。
 - 零 `unsafe`、零 FFI；网络客户端需要 `BuildTarget.HAS_NET`。
 
-## 性能基线（Performance Baselines）
+## 历史性能基线（Historical）
 
-在 `Lin 0.20.2` 下使用 `lin bench . --samples 5 --time 200ms` 实测：
+以下为早期版本在 `Lin 0.20.2` 下使用 `lin bench . --samples 5 --time 200ms` 的历史实测：
 
 | 基准用例 | 中位数耗时 | B/op | allocs/op | 说明 |
 | :--- | ---: | ---: | ---: | :--- |
@@ -117,7 +130,7 @@ fun ExampleConsul() {
 | `BenchParseNacosInstances` | 3.2 ms | 78.5 KB | 473 | 32–33 个 Nacos v2 JSON 实例解析 |
 | `BenchParseConsulServices` | 3.6 ms | 178.6 KB | 1047 | 32–33 个 Consul 健康服务条目解析 |
 
-_以上为宿主机并行负载下的终版代码实测值（`aarch64-macos`）；低负载首次实测为 `227.0 us` / `1.7 us` / `726.3 us` / `1.4 ms`。_
+_以上为宿主机并行负载下的早期实测值（`aarch64-macos`）；低负载样本为 `227.0 us` / `1.7 us` / `726.3 us` / `1.4 ms`。_
 
 ## 本地校验命令
 

@@ -1,18 +1,26 @@
+English | [简体中文](README.zh-CN.md)
+
 # nacos
 
-Pure-Lin client for **Nacos v2 HTTP OpenAPI** and **Consul HTTP API v1**, built on top of [`grove`](https://github.com/lin-community/grove) and [`resilience`](https://github.com/lin-community/resilience).
+Pure-Lin client for **Nacos 2.x (HTTP OpenAPI + gRPC 9848 bidirectional push codecs & `HeartbeatManager`)** and **Consul HTTP API v1**, built on top of [`grove`](https://github.com/lin-community/grove), [`grpc`](https://github.com/lin-community/grpc), and [`resilience`](https://github.com/lin-community/resilience).
 
 - Official Lin repository: <https://github.com/linlang-dev/lin>
 - License: Apache-2.0
-- Minimum Lin version: `0.20.0` (verified on `0.20.2`)
+- Minimum Lin version: `0.22.0`
+
+## Requirements
+
+- Lin `>= 0.22.0`
+- Pure-Lin dependencies: `grove >=0.7.0` (`features = ["http"]`), `"lin-community/grpc" = ">=0.2.3"`, `"lin-community/resilience" = ">=0.1.0"`
 
 ## Features
 
 - **Nacos 2.x gRPC (port 9848) Bidirectional Push (`NacosGrpcSession`, `NacosGrpcPayload`)**:
-  - Protobuf `Metadata`/`Payload` + 5-byte gRPC message framing via `lin-community/grpc` (`>=0.2.3`) for `ServerCheckRequest`, `HealthCheckRequest`, `ConfigChangeNotifyRequest`, `NotifySubscriberRequest`, `InstanceRequest`, and `SubscribeServiceRequest`.
-  - Bidirectional push state machine (`Disconnected -> Connected -> Reconnecting -> Closed`) with automatic ACK frame generation and `maxConfigBytes` / `maxInstances` caps.
+  - Protobuf `NacosGrpcMetadata` / `NacosGrpcPayload` + 5-byte gRPC message framing via `lin-community/grpc >=0.2.3` for `ServerCheckRequest`, `HealthCheckRequest`, `ConfigChangeNotifyRequest`, `NotifySubscriberRequest`, `InstanceRequest`, and `SubscribeServiceRequest`.
+  - Bidirectional push state machine (`GrpcSessionState`: `Disconnected -> Connected -> Reconnecting -> Closed`) with typed `ServerPushEvent` (`ConfigChanged`, `ServiceChanged`, `ClientDetection`), automatic ACK frame generation, and `maxConfigBytes` / `maxInstances` caps.
+  - Exposes `NACOS_GRPC_DEFAULT_PORT` (`9848`), `NACOS_GRPC_REQUEST_PATH` (`/Request/request`), and `NACOS_GRPC_BI_STREAM_PATH` (`/BiRequestStream/requestBiStream`).
 - **Background `HeartbeatManager`**:
-  - Thread-safe (`std.sync.RwLock`) auto-heartbeat & watch keepalive loop with jittered exponential backoff (`ComputeJitteredBackoffMs`), automatic `.Reconnecting` trigger, and deterministic graceful `Stop()`.
+  - Thread-safe (`std.sync.RwLock`) auto-heartbeat & watch keepalive loop with jittered exponential backoff (`ComputeJitteredBackoffMs`), `HeartbeatStats`, automatic `.Reconnecting` trigger, and deterministic graceful `Stop()`.
 - **Nacos v2 OpenAPI (`NacosClient`)**:
   - Config center: `GetConfig`, `PublishConfig`, `RemoveConfig`, and MD5 long-polling `WatchConfigOnce`
   - Service discovery: `RegisterInstance`, `DeregisterInstance`, `Heartbeat`, `ListHealthyInstances`, and weighted round-robin `SelectHealthyInstance`
@@ -35,7 +43,7 @@ Pure-Lin client for **Nacos v2 HTTP OpenAPI** and **Consul HTTP API v1**, built 
 
 ```toml
 [dependencies]
-"lin-community/nacos" = ">=0.1.0"
+"lin-community/nacos" = "0.1.2"
 ```
 
 ## Quick Start
@@ -106,14 +114,14 @@ All fallible APIs return `RegistryError` with `kind: RegistryErrorKind` (`Invali
 
 ## Known Limitations
 
-- Implements the **HTTP v2 OpenAPI** subset for Nacos (plus `/v1/auth/login`, `/v1/cs/configs/listener`, and `/v1/ns/instance/beat` HTTP compatibility endpoints). Nacos gRPC bidirectional push streams are not included.
+- Nacos 2.x gRPC (9848) provides wire codecs, bidirectional push session state machine, ACK framing, and background `HeartbeatManager`; HTTP v2 OpenAPI endpoints handle live config/service/auth/long-polling requests.
 - Consul support covers KV (`Get`/`Put`/`Delete`) and agent/health service APIs; blocking index watches and session locks are not included.
 - No embedded server or Raft consensus layer.
 - Zero `unsafe` and zero FFI; networking requires `BuildTarget.HAS_NET`.
 
-## Performance Baselines
+## Performance Baselines (Historical)
 
-Measured with `lin bench . --samples 5 --time 200ms` on Lin `0.20.2`:
+Historical baseline measured with `lin bench . --samples 5 --time 200ms` on Lin `0.20.2`:
 
 | Benchmark | Median | B/op | allocs/op | Notes |
 | :--- | ---: | ---: | ---: | :--- |

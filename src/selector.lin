@@ -5,56 +5,69 @@ pub fun FilterHealthyInstances(instances: Slice[ServiceInstance]) -> List[Servic
 	let out: List[ServiceInstance] = []
 	var i: I64 = 0
 	for i < instances.Len() {
-		let inst = instances[i]
-		if inst.healthy && inst.weight == inst.weight && inst.weight > 0.0 {
-			out.Push(inst)
+		let w = instances[i].weight
+		if instances[i].healthy && w == w && w > 0.0 {
+			out.Push(instances[i])
 		}
 		i += 1
 	}
 	out
 }
 
-/// Deterministically selects one healthy instance using weighted cumulative mapping
-/// over `cursor` (caller supplies monotonic counter or PRNG step).
-///
-/// Uses pure integer-scaled slot arithmetic (`weight * 1000`, capped) when weights are
-/// moderate, falling back cleanly to floating-point cumulative weight scan for full
-/// precision. Returns `.NotFound` when no healthy positive-weight instance exists.
-pub fun SelectWeightedIndex(instances: Slice[ServiceInstance], cursor: I64) -> I64 ! RegistryError {
+@NoGC
+fun SelectWeightedIndexFast(instances: Slice[ServiceInstance], cursor: I64) -> I64 {
+	let n = instances.Len()
 	var totalWeight: F64 = 0.0
 	var healthyCount: I64 = 0
+	var firstHealthy: I64 = -1
 	var i: I64 = 0
-	for i < instances.Len() {
-		let inst = instances[i]
-		if inst.healthy && inst.weight == inst.weight && inst.weight > 0.0 {
-			totalWeight += inst.weight
+	for i < n {
+		let w = instances[i].weight
+		if instances[i].healthy && w == w && w > 0.0 {
+			if firstHealthy < 0 {
+				firstHealthy = i
+			}
+			totalWeight += w
 			healthyCount += 1
 		}
 		i += 1
 	}
 	if healthyCount == 0 || totalWeight <= 0.0 {
-		return .Err(RegistryError.NotFound("no healthy service instances available"))
+		return -1
 	}
-	// Smooth golden-ratio-free deterministic stepping across integer-scaled buckets.
+	if healthyCount == 1 {
+		return firstHealthy
+	}
 	let normCursor = if cursor < 0 { 0 - cursor } else { cursor }
-	let buckets: I64 = 10000
-	let slot = normCursor % buckets
-	let target = (slot as F64 + 0.5) / buckets as F64 * totalWeight
+	let slot = normCursor % 10000
+	let target = (slot as F64 + 0.5) * 0.0001 * totalWeight
 	var acc: F64 = 0.0
-	var lastHealthy: I64 = -1
-	i = 0
-	for i < instances.Len() {
-		let inst = instances[i]
-		if inst.healthy && inst.weight == inst.weight && inst.weight > 0.0 {
+	var lastHealthy: I64 = firstHealthy
+	i = firstHealthy
+	for i < n {
+		let w = instances[i].weight
+		if instances[i].healthy && w == w && w > 0.0 {
 			lastHealthy = i
-			acc += inst.weight
+			acc += w
 			if target < acc {
-				return .Ok(i)
+				return i
 			}
 		}
 		i += 1
 	}
-	.Ok(lastHealthy)
+	lastHealthy
+}
+
+/// Deterministically selects one healthy instance using weighted cumulative mapping
+/// over `cursor` (caller supplies monotonic counter or PRNG step).
+///
+/// Returns `.NotFound` when no healthy positive-weight instance exists.
+pub fun SelectWeightedIndex(instances: Slice[ServiceInstance], cursor: I64) -> I64 ! RegistryError {
+	let idx = SelectWeightedIndexFast(instances, cursor)
+	if idx < 0 {
+		return .Err(RegistryError.NotFound("no healthy service instances available"))
+	}
+	.Ok(idx)
 }
 
 /// Selects one healthy instance from `instances` using `cursor`.
@@ -86,10 +99,10 @@ pub fun SelectSmoothWeightedIndex(
 	var bestWeight: F64 = 0.0
 	var i: I64 = 0
 	for i < n {
-		let inst = instances[i]
-		if inst.healthy && inst.weight == inst.weight && inst.weight > 0.0 {
-			totalWeight += inst.weight
-			let cw = currentWeights[i] + inst.weight
+		let w = instances[i].weight
+		if instances[i].healthy && w == w && w > 0.0 {
+			totalWeight += w
+			let cw = currentWeights[i] + w
 			currentWeights.Set(i, cw)
 			if bestIdx < 0 || cw > bestWeight {
 				bestIdx = i
@@ -110,35 +123,6 @@ pub fun SelectSmoothWeightedInstance(
 	instances: Slice[ServiceInstance],
 	var currentWeights: List[F64],
 ) -> ServiceInstance ! RegistryError {
-	let n = instances.Len()
-	if currentWeights.Len() != n {
-		currentWeights.Clear()
-		var k: I64 = 0
-		for k < n {
-			currentWeights.Push(0.0)
-			k += 1
-		}
-	}
-	var totalWeight: F64 = 0.0
-	var bestIdx: I64 = -1
-	var bestWeight: F64 = 0.0
-	var i: I64 = 0
-	for i < n {
-		let inst = instances[i]
-		if inst.healthy && inst.weight == inst.weight && inst.weight > 0.0 {
-			totalWeight += inst.weight
-			let cw = currentWeights[i] + inst.weight
-			currentWeights.Set(i, cw)
-			if bestIdx < 0 || cw > bestWeight {
-				bestIdx = i
-				bestWeight = cw
-			}
-		}
-		i += 1
-	}
-	if bestIdx < 0 || totalWeight <= 0.0 {
-		return .Err(RegistryError.NotFound("no healthy service instances available"))
-	}
-	currentWeights.Set(bestIdx, currentWeights[bestIdx] - totalWeight)
-	.Ok(instances[bestIdx].Clone())
+	let idx = try SelectSmoothWeightedIndex(instances, var currentWeights)
+	.Ok(instances[idx].Clone())
 }

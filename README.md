@@ -43,7 +43,7 @@ Pure-Lin client for **Nacos 2.x (HTTP OpenAPI + gRPC 9848 bidirectional push cod
 
 ```toml
 [dependencies]
-"lin-community/nacos" = "0.1.2"
+"lin-community/nacos" = "0.1.4"
 ```
 
 ## Quick Start
@@ -119,18 +119,19 @@ All fallible APIs return `RegistryError` with `kind: RegistryErrorKind` (`Invali
 - No embedded server or Raft consensus layer.
 - Zero `unsafe` and zero FFI; networking requires `BuildTarget.HAS_NET`.
 
-## Performance Baselines (Historical)
+## Benchmarks (`Lin 0.22.0-rc.1`, Apple M6 `aarch64-macos`, `samples=5, time=200ms`)
 
-Historical baseline measured with `lin bench . --samples 5 --time 200ms` on Lin `0.20.2`:
+Measured with `lin bench . --samples 5 --time 200ms`:
 
-| Benchmark | Median | B/op | allocs/op | Notes |
+| Benchmark | `0.1.3` Baseline | `0.1.4` | Speedup | Alloc / Op (`0.1.3` → `0.1.4`) |
 | :--- | ---: | ---: | ---: | :--- |
-| `BenchMd5ConfigDigest` | 568.3 us | 0 B | 0 | ~3.9 KiB YAML config digest |
-| `BenchSelectWeightedInstance` | 3.5 us | 0 B | 0 | 32 mixed-weight instances |
-| `BenchParseNacosInstances` | 3.2 ms | 78.5 KB | 473 | 32–33 Nacos v2 JSON hosts |
-| `BenchParseConsulServices` | 3.6 ms | 178.6 KB | 1047 | 32–33 Consul health entries |
-
-_Measured under concurrent host load (`aarch64-macos`); earlier quiet sample measured `227.0 us` / `1.7 us` / `726.3 us` / `1.4 ms`._
+| `BenchParseConsulServicesInto` (reusable `List[ServiceInstance]`) | `281.0 us` | **`42.0 us`** | **6.69x** | `175.3 KB / 984` → **`20.4 KB / 130`** |
+| `BenchParseConsulServices` (`32–33` Consul health entries) | `281.0 us` | **`42.1 us`** | **6.67x** | `175.3 KB / 984` → **`22.4 KB / 132`** |
+| `BenchParseNacosInstancesInto` (reusable `List[ServiceInstance]`) | `159.4 us` | **`31.0 us`** | **5.14x** | `74.8 KB / 407` → **`20.3 KB / 130`** |
+| `BenchParseNacosInstances` (`32–33` Nacos v2 JSON hosts) | `159.4 us` | **`31.3 us`** | **5.09x** | `74.8 KB / 407` → **`22.1 KB / 132`** |
+| `BenchMd5ConfigDigestInto` (~3.9 KiB YAML, reusable `List[U8]`) | `44.4 us` | **`13.4 us`** | **3.31x** | **`0 B / 0`** |
+| `BenchMd5ConfigDigest` (~3.9 KiB YAML config digest) | `44.4 us` | **`13.4 us`** | **3.31x** | `36 B / 1` |
+| `BenchSelectWeightedInstance` (`32` mixed-weight instances) | `88.8 ns` | **`65.9 ns`** | **1.35x** | **`0 B / 0`** |
 
 ## Development
 

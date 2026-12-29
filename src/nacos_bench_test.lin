@@ -89,6 +89,40 @@ fun BenchMd5ConfigDigest(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchMd5ConfigDigestInto(b: ^testing.Bench) {
+	let base = """
+		server:
+		  port: 8080
+		  tomcat:
+		    max-threads: 200
+		spring:
+		  application:
+		    name: payment-service
+		  datasource:
+		    url: jdbc:postgresql://db.internal:5432/payments
+		    pool-size: 32
+
+		"""
+	let sb = StringBuilder.New()
+	var k: I64 = 0
+	for k < 24 {
+		sb.Append(base)
+		k += 1
+	}
+	let sampleA = sb.Build()
+	let sampleB = sampleA + "feature.flag: true\n"
+	let out = List[U8].WithCapacity(32)
+	let counter: List[I64] = [0]
+	b.Iter { =>
+		let idx = counter[0]
+		let s = if (idx & 1) == 0 { sampleA } else { sampleB }
+		Md5HexInto(s.Bytes(), out)
+		b.Keep(out.Len())
+		counter.Set(0, idx + 1)
+	}
+}
+
+@Bench
 fun BenchSelectWeightedInstance(b: ^testing.Bench) {
 	let instances: List[ServiceInstance] = []
 	var k: I64 = 0
@@ -132,6 +166,25 @@ fun BenchParseNacosInstances(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchParseNacosInstancesInto(b: ^testing.Bench) {
+	let payloadA = BuildNacosInstancesJson(32)
+	let payloadB = BuildNacosInstancesJson(33)
+	let limits = RegistryLimits.Default()
+	let out = List[ServiceInstance].WithCapacity(64)
+	let counter: List[I64] = [0]
+	b.Iter { =>
+		let i = counter[0]
+		let src = if (i & 1) == 0 { payloadA } else { payloadB }
+		let n = match ParseNacosInstancesInto(src, limits, out) {
+			.Ok(cnt) => cnt
+			.Err(_) => -1
+		}
+		b.Keep(n)
+		counter.Set(0, i + 1)
+	}
+}
+
+@Bench
 fun BenchParseConsulServices(b: ^testing.Bench) {
 	let payloadA = BuildConsulServicesJson(32)
 	let payloadB = BuildConsulServicesJson(33)
@@ -142,6 +195,25 @@ fun BenchParseConsulServices(b: ^testing.Bench) {
 		let src = if (i & 1) == 0 { payloadA } else { payloadB }
 		let n = match ParseConsulServices(src, limits) {
 			.Ok(list) => list.Len()
+			.Err(_) => -1
+		}
+		b.Keep(n)
+		counter.Set(0, i + 1)
+	}
+}
+
+@Bench
+fun BenchParseConsulServicesInto(b: ^testing.Bench) {
+	let payloadA = BuildConsulServicesJson(32)
+	let payloadB = BuildConsulServicesJson(33)
+	let limits = RegistryLimits.Default()
+	let out = List[ServiceInstance].WithCapacity(64)
+	let counter: List[I64] = [0]
+	b.Iter { =>
+		let i = counter[0]
+		let src = if (i & 1) == 0 { payloadA } else { payloadB }
+		let n = match ParseConsulServicesInto(src, limits, out) {
+			.Ok(cnt) => cnt
 			.Err(_) => -1
 		}
 		b.Keep(n)

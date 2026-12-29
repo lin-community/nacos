@@ -1,0 +1,86 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestMd5HexIntoAndCodecFastPathParity(t: ^testing.Test) {
+	// 1. Md5HexInto parity across empty, 55B, 56B, 64B, 128B, and 1000B payloads.
+	let out = List[U8].WithCapacity(32)
+	let samples = [
+		"", "a", "abc", "x".Repeat(55), "x".Repeat(56), "x".Repeat(64), "y".Repeat(128),
+		"z".Repeat(1000),
+	]
+	for s in samples {
+		Md5HexInto(s.Bytes(), out)
+		t.Equal(String.FromBytes(out.AsSlice()), Md5TextHex(s))
+	}
+
+	// 2. ParseNacosInstancesInto reuse, duplicate-key rejection, escaped metadata fallback, and error codes.
+	let limits = RegistryLimits{ maxInstances: 8 }
+	let nacosBuf: List[ServiceInstance] = [ServiceInstance{ ip: "stale"; port: 1 }]
+	let nacosV2 = #"{"code":0,"data":{"hosts":[{"ip":"10.0.0.1","port":8080,"weight":2.5,"healthy":true,"enabled":true,"metadata":{"env":"prod","tier":"edge"}},{"ip":"10.0.0.2","port":8081,"weight":1,"healthy":true,"enabled":false,"metadata":{}}]}}"#
+	match ParseNacosInstancesInto(nacosV2, limits, nacosBuf) {
+		.Ok(cnt) => {
+			t.Equal(cnt, 2)
+			t.Equal(nacosBuf[0].ip, "10.0.0.1")
+			t.Equal(nacosBuf[0].port, 8080)
+			t.Assert(nacosBuf[0].healthy)
+			t.Equal(nacosBuf[0].metadata.GetOr("tier", ""), "edge")
+			t.Assert(!nacosBuf[1].healthy)
+		}
+		.Err(e) => t.Fail("ParseNacosInstancesInto failed: " + e.ToString())
+	}
+
+	// Escaped metadata value triggers std.json fallback seamlessly.
+	let escapedNacos = #"{"code":0,"data":{"hosts":[{"ip":"10.0.0.9","port":9090,"metadata":{"note":"line1\nline2"}}]}}"#
+	match ParseNacosInstancesInto(escapedNacos, limits, nacosBuf) {
+		.Ok(cnt) => {
+			t.Equal(cnt, 1)
+			t.Equal(nacosBuf[0].metadata.GetOr("note", ""), "line1\nline2")
+		}
+		.Err(e) => t.Fail("escaped Nacos fallback failed: " + e.ToString())
+	}
+
+	// Duplicate keys must still be rejected via strict fallback.
+	let dupNacos = #"{"code":0,"data":{"hosts":[{"ip":"10.0.0.1","ip":"10.0.0.2","port":8080}]}}"#
+	match ParseNacosInstancesInto(dupNacos, limits, nacosBuf) {
+		.Ok(_) => t.Fail("duplicate key in Nacos host must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "Parse")
+	}
+
+	// Non-zero code maps to Http error.
+	let errNacos = #"{"code":500,"message":"server busy","data":{"hosts":[]}}"#
+	match ParseNacosInstancesInto(errNacos, limits, nacosBuf) {
+		.Ok(_) => t.Fail("non-zero Nacos code must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "Http")
+	}
+
+	// 3. ParseConsulServicesInto reuse, fallback, duplicate key rejection, and maxInstances cap.
+	let consulBuf: List[ServiceInstance] = [ServiceInstance{ ip: "stale"; port: 1 }]
+	let consulJson = #"[{"Node":{"Address":"10.1.0.1"},"Service":{"Address":"","Port":8500,"Weights":{"Passing":3,"Warning":1},"Meta":{"dc":"dc1"}},"Checks":[{"Status":"passing"},{"Status":"warning"}]},{"Node":{"Address":"10.1.0.2"},"Service":{"Address":"10.1.0.5","Port":8501,"Weights":{"Passing":2.5},"Meta":{}},"Checks":[{"Status":"passing"}]}]"#
+	match ParseConsulServicesInto(consulJson, limits, consulBuf) {
+		.Ok(cnt) => {
+			t.Equal(cnt, 2)
+			t.Equal(consulBuf[0].ip, "10.1.0.1")
+			t.Assert(!consulBuf[0].healthy)
+			t.Equal(consulBuf[1].ip, "10.1.0.5")
+			t.Assert(consulBuf[1].healthy)
+		}
+		.Err(e) => t.Fail("ParseConsulServicesInto failed: " + e.ToString())
+	}
+
+	let dupConsul = #"[{"Service":{"Address":"10.1.0.1","Port":8500,"Port":8501}}]"#
+	match ParseConsulServicesInto(dupConsul, limits, consulBuf) {
+		.Ok(_) => t.Fail("duplicate key in Consul service must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "Parse")
+	}
+
+	// Tight limit returns LimitExceeded and leaves buffer clean.
+	match ParseConsulServicesInto(consulJson, RegistryLimits{ maxInstances: 1 }, consulBuf) {
+		.Ok(_) => t.Fail("expected LimitExceeded")
+		.Err(e) => {
+			t.Equal(e.kind.ToString(), "LimitExceeded")
+			t.Equal(consulBuf.Len(), 0)
+		}
+	}
+}

@@ -1,0 +1,541 @@
+//! Zero-DOM streaming fast-path parser for Consul `/v1/health/service` payloads,
+//! with automatic fallback to strict `std.json` decoding.
+
+/// Parses a Consul `"Node": { "Address": "..." }` sub-object.
+fun CJsonParseConsulNode(src: String, bs: Slice[U8], pos: I64) -> struct(String, I64, Bool) {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'{' {
+		return .("", pos, false)
+	}
+	var p = CJsonSkipWs(bs, pos + 1)
+	if p >= n {
+		return .("", pos, false)
+	}
+	if bs[p] == b'}' {
+		return .("", p + 1, true)
+	}
+	var nodeAddr = ""
+	var nodeSeen: U32 = 0u32
+	for true {
+		let nkEnd = CJsonScanPlainStr(bs, p)
+		if nkEnd < 0 {
+			return .("", pos, false)
+		}
+		let nks = p + 1
+		p = CJsonSkipWs(bs, nkEnd + 1)
+		if p >= n || bs[p] != b':' {
+			return .("", pos, false)
+		}
+		p = CJsonSkipWs(bs, p + 1)
+		if !CJsonSliceEq(bs, nks, nkEnd, b"Address") || (nodeSeen & 1u32) != 0u32 {
+			return .("", pos, false)
+		}
+		nodeSeen = nodeSeen | 1u32
+		let vEnd = CJsonScanPlainStr(bs, p)
+		if vEnd < 0 {
+			return .("", pos, false)
+		}
+		nodeAddr = src.Slice(p + 1, vEnd)
+		p = CJsonSkipWs(bs, vEnd + 1)
+		if p >= n {
+			return .("", pos, false)
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b'}' {
+			return .(nodeAddr, p + 1, true)
+		} else {
+			return .("", pos, false)
+		}
+	}
+	.("", pos, false)
+}
+
+/// Parses a Consul `"Weights": { "Passing": ..., "Warning": ... }` sub-object.
+fun CJsonParseConsulWeights(bs: Slice[U8], pos: I64) -> struct(F64, I64, Bool) {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'{' {
+		return .(1.0, pos, false)
+	}
+	var p = CJsonSkipWs(bs, pos + 1)
+	if p >= n {
+		return .(1.0, pos, false)
+	}
+	if bs[p] == b'}' {
+		return .(1.0, p + 1, true)
+	}
+	var weight: F64 = 1.0
+	var wSeen: U32 = 0u32
+	for true {
+		let wkEnd = CJsonScanPlainStr(bs, p)
+		if wkEnd < 0 {
+			return .(1.0, pos, false)
+		}
+		let wks = p + 1
+		p = CJsonSkipWs(bs, wkEnd + 1)
+		if p >= n || bs[p] != b':' {
+			return .(1.0, pos, false)
+		}
+		p = CJsonSkipWs(bs, p + 1)
+		if CJsonSliceEq(bs, wks, wkEnd, b"Passing") {
+			if (wSeen & 1u32) != 0u32 {
+				return .(1.0, pos, false)
+			}
+			wSeen = wSeen | 1u32
+			let wr = CJsonScanWeightF64(bs, p)
+			if !wr.2 {
+				return .(1.0, pos, false)
+			}
+			weight = wr.0
+			p = wr.1
+		} else if CJsonSliceEq(bs, wks, wkEnd, b"Warning") {
+			if (wSeen & 2u32) != 0u32 {
+				return .(1.0, pos, false)
+			}
+			wSeen = wSeen | 2u32
+			let wr = CJsonScanWeightF64(bs, p)
+			if !wr.2 {
+				return .(1.0, pos, false)
+			}
+			p = wr.1
+		} else {
+			return .(1.0, pos, false)
+		}
+		p = CJsonSkipWs(bs, p)
+		if p >= n {
+			return .(1.0, pos, false)
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b'}' {
+			return .(weight, p + 1, true)
+		} else {
+			return .(1.0, pos, false)
+		}
+	}
+	.(1.0, pos, false)
+}
+
+/// Parses a Consul `"Service": { ... }` sub-object into `(svcAddr, port, hasPort, weight, nextPos, ok)`.
+fun CJsonParseConsulService(
+	src: String,
+	bs: Slice[U8],
+	pos: I64,
+	meta: Map[String, String],
+) -> struct(String, I64, Bool, F64, I64, Bool) {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'{' {
+		return .("", 0, false, 1.0, pos, false)
+	}
+	var p = CJsonSkipWs(bs, pos + 1)
+	if p >= n || bs[p] == b'}' {
+		return .("", 0, false, 1.0, pos, false)
+	}
+	var svcAddr = ""
+	var port: I64 = 0
+	var hasPort = false
+	var weight: F64 = 1.0
+	var svcSeen: U32 = 0u32
+	for true {
+		let skEnd = CJsonScanPlainStr(bs, p)
+		if skEnd < 0 {
+			return .("", 0, false, 1.0, pos, false)
+		}
+		let sks = p + 1
+		let skLen = skEnd - sks
+		p = CJsonSkipWs(bs, skEnd + 1)
+		if p >= n || bs[p] != b':' {
+			return .("", 0, false, 1.0, pos, false)
+		}
+		p = CJsonSkipWs(bs, p + 1)
+		if skLen == 7 && bs[sks] == b'A' && CJsonSliceEq(bs, sks, skEnd, b"Address") {
+			if (svcSeen & 1u32) != 0u32 {
+				return .("", 0, false, 1.0, pos, false)
+			}
+			svcSeen = svcSeen | 1u32
+			let vEnd = CJsonScanPlainStr(bs, p)
+			if vEnd < 0 {
+				return .("", 0, false, 1.0, pos, false)
+			}
+			svcAddr = src.Slice(p + 1, vEnd)
+			p = vEnd + 1
+		} else if skLen == 4 && bs[sks] == b'P' && CJsonSliceEq(bs, sks, skEnd, b"Port") {
+			if (svcSeen & 2u32) != 0u32 {
+				return .("", 0, false, 1.0, pos, false)
+			}
+			svcSeen = svcSeen | 2u32
+			let ir = CJsonScanNonNegInt(bs, p)
+			if !ir.2 || ir.0 < 1 || ir.0 > 65535 {
+				return .("", 0, false, 1.0, pos, false)
+			}
+			port = ir.0
+			hasPort = true
+			p = ir.1
+		} else if skLen == 7 && bs[sks] == b'W' && CJsonSliceEq(bs, sks, skEnd, b"Weights") {
+			if (svcSeen & 4u32) != 0u32 {
+				return .("", 0, false, 1.0, pos, false)
+			}
+			svcSeen = svcSeen | 4u32
+			let wr = CJsonParseConsulWeights(bs, p)
+			if !wr.2 {
+				return .("", 0, false, 1.0, pos, false)
+			}
+			weight = wr.0
+			p = wr.1
+		} else if skLen == 4 && bs[sks] == b'M' && CJsonSliceEq(bs, sks, skEnd, b"Meta") {
+			if (svcSeen & 8u32) != 0u32 {
+				return .("", 0, false, 1.0, pos, false)
+			}
+			svcSeen = svcSeen | 8u32
+			let mr = CJsonParsePlainStringMapInto(src, bs, p, meta)
+			if !mr.1 {
+				return .("", 0, false, 1.0, pos, false)
+			}
+			p = mr.0
+		} else {
+			return .("", 0, false, 1.0, pos, false)
+		}
+		p = CJsonSkipWs(bs, p)
+		if p >= n {
+			return .("", 0, false, 1.0, pos, false)
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b'}' {
+			return .(svcAddr, port, hasPort, weight, p + 1, true)
+		} else {
+			return .("", 0, false, 1.0, pos, false)
+		}
+	}
+	.("", 0, false, 1.0, pos, false)
+}
+
+/// Parses a single Consul check object `{ "Status": "passing" }`.
+fun CJsonParseConsulCheckItem(bs: Slice[U8], pos: I64) -> struct(Bool, I64, Bool) {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'{' {
+		return .(true, pos, false)
+	}
+	var p = CJsonSkipWs(bs, pos + 1)
+	if p >= n || bs[p] == b'}' {
+		return .(true, pos, false)
+	}
+	var passing = true
+	var chkSeen: U32 = 0u32
+	for true {
+		let ckEnd = CJsonScanPlainStr(bs, p)
+		if ckEnd < 0 {
+			return .(true, pos, false)
+		}
+		let cks = p + 1
+		p = CJsonSkipWs(bs, ckEnd + 1)
+		if p >= n || bs[p] != b':' {
+			return .(true, pos, false)
+		}
+		p = CJsonSkipWs(bs, p + 1)
+		if !CJsonSliceEq(bs, cks, ckEnd, b"Status") || (chkSeen & 1u32) != 0u32 {
+			return .(true, pos, false)
+		}
+		chkSeen = chkSeen | 1u32
+		let vEnd = CJsonScanPlainStr(bs, p)
+		if vEnd < 0 {
+			return .(true, pos, false)
+		}
+		if !CJsonSliceEq(bs, p + 1, vEnd, b"passing") {
+			passing = false
+		}
+		p = CJsonSkipWs(bs, vEnd + 1)
+		if p >= n {
+			return .(true, pos, false)
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b'}' {
+			return .(passing, p + 1, true)
+		} else {
+			return .(true, pos, false)
+		}
+	}
+	.(true, pos, false)
+}
+
+/// Parses a Consul `"Checks": [ ... ]` array into `(allPassing, nextPos, ok)`.
+fun CJsonParseConsulChecks(bs: Slice[U8], pos: I64) -> struct(Bool, I64, Bool) {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'[' {
+		return .(true, pos, false)
+	}
+	var p = CJsonSkipWs(bs, pos + 1)
+	if p >= n {
+		return .(true, pos, false)
+	}
+	if bs[p] == b']' {
+		return .(true, p + 1, true)
+	}
+	var healthy = true
+	for true {
+		let item = CJsonParseConsulCheckItem(bs, p)
+		if !item.2 {
+			return .(true, pos, false)
+		}
+		if !item.0 {
+			healthy = false
+		}
+		p = CJsonSkipWs(bs, item.1)
+		if p >= n {
+			return .(true, pos, false)
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b']' {
+			return .(healthy, p + 1, true)
+		} else {
+			return .(true, pos, false)
+		}
+	}
+	.(true, pos, false)
+}
+
+/// Parses a single Consul health entry object `{ "Node": ..., "Service": ..., "Checks": ... }`.
+fun CJsonParseConsulEntry(src: String, bs: Slice[U8], pos: I64, out: List[ServiceInstance]) -> struct(I64, Bool) {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'{' {
+		return .(pos, false)
+	}
+	var p = CJsonSkipWs(bs, pos + 1)
+	if p >= n || bs[p] == b'}' {
+		return .(pos, false)
+	}
+	var entrySeen: U32 = 0u32
+	var nodeAddr = ""
+	var svcAddr = ""
+	var port: I64 = 0
+	var hasPort = false
+	var hasService = false
+	var weight: F64 = 1.0
+	var healthy = true
+	let meta: Map[String, String] = [:]
+
+	for true {
+		let kEnd = CJsonScanPlainStr(bs, p)
+		if kEnd < 0 {
+			return .(pos, false)
+		}
+		let ks = p + 1
+		let kLen = kEnd - ks
+		p = CJsonSkipWs(bs, kEnd + 1)
+		if p >= n || bs[p] != b':' {
+			return .(pos, false)
+		}
+		p = CJsonSkipWs(bs, p + 1)
+		if kLen == 4 && CJsonSliceEq(bs, ks, kEnd, b"Node") {
+			if (entrySeen & 1u32) != 0u32 {
+				return .(pos, false)
+			}
+			entrySeen = entrySeen | 1u32
+			let nr = CJsonParseConsulNode(src, bs, p)
+			if !nr.2 {
+				return .(pos, false)
+			}
+			nodeAddr = nr.0
+			p = nr.1
+		} else if kLen == 7 && CJsonSliceEq(bs, ks, kEnd, b"Service") {
+			if (entrySeen & 2u32) != 0u32 {
+				return .(pos, false)
+			}
+			entrySeen = entrySeen | 2u32
+			hasService = true
+			let sr = CJsonParseConsulService(src, bs, p, meta)
+			if !sr.5 {
+				return .(pos, false)
+			}
+			svcAddr = sr.0
+			port = sr.1
+			hasPort = sr.2
+			weight = sr.3
+			p = sr.4
+		} else if kLen == 6 && CJsonSliceEq(bs, ks, kEnd, b"Checks") {
+			if (entrySeen & 4u32) != 0u32 {
+				return .(pos, false)
+			}
+			entrySeen = entrySeen | 4u32
+			let cr = CJsonParseConsulChecks(bs, p)
+			if !cr.2 {
+				return .(pos, false)
+			}
+			healthy = cr.0
+			p = cr.1
+		} else {
+			return .(pos, false)
+		}
+		p = CJsonSkipWs(bs, p)
+		if p >= n {
+			return .(pos, false)
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b'}' {
+			p += 1
+			break
+		} else {
+			return .(pos, false)
+		}
+	}
+	let ip = if svcAddr.Len() > 0 { svcAddr } else { nodeAddr }
+	if !hasService || !hasPort || ip.Len() == 0 {
+		return .(pos, false)
+	}
+	out.Push(ServiceInstance{
+		ip: ip
+		port: port
+		weight: weight
+		healthy: healthy
+		metadata: meta
+	})
+	.(p, true)
+}
+
+fun TryFastParseConsulServicesInto(
+	jsonText: String,
+	limits: RegistryLimits,
+	out: List[ServiceInstance],
+) -> FastParseOutcome {
+	let bs = jsonText.Bytes()
+	let n = bs.Len()
+	var p = CJsonSkipWs(bs, 0)
+	if p >= n || bs[p] != b'[' {
+		return .Fallback
+	}
+	p = CJsonSkipWs(bs, p + 1)
+	if p >= n {
+		return .Fallback
+	}
+	out.Clear()
+	if bs[p] == b']' {
+		if CJsonSkipWs(bs, p + 1) == n {
+			return .Matched(0)
+		}
+		return .Fallback
+	}
+	for true {
+		if out.Len() >= limits.maxInstances {
+			return .LimitExceeded
+		}
+		let entry = CJsonParseConsulEntry(jsonText, bs, p, out)
+		if !entry.1 {
+			return .Fallback
+		}
+		p = CJsonSkipWs(bs, entry.0)
+		if p >= n {
+			return .Fallback
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b']' {
+			p += 1
+			break
+		} else {
+			return .Fallback
+		}
+	}
+	if CJsonSkipWs(bs, p) != n {
+		return .Fallback
+	}
+	.Matched(out.Len())
+}
+
+/// Parses a Consul `/v1/health/service/<name>?passing=true` JSON response array into `out`
+/// (clearing `out` first), enforcing `limits.maxInstances` and returning the count parsed.
+pub fun ParseConsulServicesInto(
+	jsonText: String,
+	limits: RegistryLimits,
+	out: List[ServiceInstance],
+) -> I64 ! RegistryError {
+	match TryFastParseConsulServicesInto(jsonText, limits, out) {
+		.Matched(cnt) => return .Ok(cnt)
+		.LimitExceeded => {
+			out.Clear()
+			return .Err(RegistryError.LimitExceeded("instance count exceeds maxInstances (" + limits.maxInstances.ToString() + ")"))
+		}
+		.Fallback => {}
+	}
+	out.Clear()
+	let root = try ParseJsonStrict(jsonText)
+	let arr = match root.AsArr() {
+		.Some(a) => a
+		.None => return .Err(RegistryError.Parse("consul health response must be a JSON array"))
+	}
+	if arr.Len() > limits.maxInstances {
+		return .Err(RegistryError.LimitExceeded("instance count exceeds maxInstances (" + limits.maxInstances.ToString() + ")"))
+	}
+	out.Reserve(arr.Len())
+	var i: I64 = 0
+	for i < arr.Len() {
+		let entry = arr[i]
+		let svc = match entry.Get("Service") {
+			.Some(s) => s
+			.None => return .Err(RegistryError.Parse("consul health entry missing Service object"))
+		}
+		var ip = svc.GetStr("Address") ?? ""
+		if ip.Len() == 0 {
+			if let .Some(node) = entry.Get("Node") {
+				ip = node.GetStr("Address") ?? ""
+			}
+		}
+		if ip.Len() == 0 {
+			return .Err(RegistryError.Parse("consul service missing Address"))
+		}
+		let port = match svc.GetInt("Port") {
+			.Some(p) => p
+			.None => return .Err(RegistryError.Parse("consul service missing Port"))
+		}
+		if port < 1 || port > 65535 {
+			return .Err(RegistryError.Parse("consul service has invalid Port"))
+		}
+		var weight: F64 = 1.0
+		if let .Some(weights) = svc.Get("Weights") {
+			weight = ReadJsonWeight(weights, "Passing")
+		}
+		var healthy = true
+		if let .Some(checks) = entry.GetArr("Checks") {
+			var ci: I64 = 0
+			for ci < checks.Len() {
+				let st = checks[ci].GetStr("Status") ?? "passing"
+				if st != "passing" {
+					healthy = false
+					break
+				}
+				ci += 1
+			}
+		}
+		let meta = ReadJsonMetadata(svc, "Meta")
+		out.Push(ServiceInstance{
+			ip: ip
+			port: port
+			weight: weight
+			healthy: healthy
+			metadata: meta
+		})
+		i += 1
+	}
+	.Ok(out.Len())
+}
+
+/// Parses a Consul `/v1/health/service/<name>?passing=true` JSON response array.
+///
+/// Enforces `limits.maxInstances` before allocating the output list.
+pub fun ParseConsulServices(jsonText: String, limits: RegistryLimits) -> List[ServiceInstance] ! RegistryError {
+	let est = if jsonText.Len() > 160 {
+		let e = jsonText.Len() / 128
+		if e > limits.maxInstances {
+			limits.maxInstances
+		} else {
+			e
+		}
+	} else {
+		4
+	}
+	let out = List[ServiceInstance].WithCapacity(est)
+	_ = try ParseConsulServicesInto(jsonText, limits, out)
+	.Ok(out)
+}

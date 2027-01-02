@@ -43,7 +43,7 @@ Pure-Lin client for **Nacos 2.x (HTTP OpenAPI + gRPC 9848 bidirectional push cod
 
 ```toml
 [dependencies]
-"lin-community/nacos" = "0.1.4"
+"lin-community/nacos" = "0.1.6"
 ```
 
 ## Quick Start
@@ -119,27 +119,28 @@ All fallible APIs return `RegistryError` with `kind: RegistryErrorKind` (`Invali
 - No embedded server or Raft consensus layer.
 - Zero `unsafe` and zero FFI; networking requires `BuildTarget.HAS_NET`.
 
-## Benchmarks (`Lin 0.22.0-rc.1`, Apple M6 `aarch64-macos`, `samples=5, time=200ms`)
+## Benchmarks (`Lin 0.22.0`, `aarch64-macos`, `--opt speed`, `samples=3, time=100ms`)
 
-Measured with `lin bench . --samples 5 --time 200ms`:
+Measured with `lin bench --opt speed --time 100ms --samples 3 .`:
 
-| Benchmark | `0.1.3` Baseline | `0.1.4` | Speedup | Alloc / Op (`0.1.3` → `0.1.4`) |
-| :--- | ---: | ---: | ---: | :--- |
-| `BenchParseConsulServicesInto` (reusable `List[ServiceInstance]`) | `281.0 us` | **`42.0 us`** | **6.69x** | `175.3 KB / 984` → **`20.4 KB / 130`** |
-| `BenchParseConsulServices` (`32–33` Consul health entries) | `281.0 us` | **`42.1 us`** | **6.67x** | `175.3 KB / 984` → **`22.4 KB / 132`** |
-| `BenchParseNacosInstancesInto` (reusable `List[ServiceInstance]`) | `159.4 us` | **`31.0 us`** | **5.14x** | `74.8 KB / 407` → **`20.3 KB / 130`** |
-| `BenchParseNacosInstances` (`32–33` Nacos v2 JSON hosts) | `159.4 us` | **`31.3 us`** | **5.09x** | `74.8 KB / 407` → **`22.1 KB / 132`** |
-| `BenchMd5ConfigDigestInto` (~3.9 KiB YAML, reusable `List[U8]`) | `44.4 us` | **`13.4 us`** | **3.31x** | **`0 B / 0`** |
-| `BenchMd5ConfigDigest` (~3.9 KiB YAML config digest) | `44.4 us` | **`13.4 us`** | **3.31x** | `36 B / 1` |
-| `BenchSelectWeightedInstance` (`32` mixed-weight instances) | `88.8 ns` | **`65.9 ns`** | **1.35x** | **`0 B / 0`** |
+| Benchmark | `0.1.6` Median | `vs pre_opt` (`0.1.5`) | Alloc / Op |
+| :--- | ---: | ---: | :--- |
+| `BenchParseConsulServicesInto` (reusable `List[ServiceInstance]`) | **`44.0 us`** | **`-14.1%`** | `20.3 KB / 130` |
+| `BenchParseConsulServices` (`32–33` Consul health entries) | **`44.5 us`** | **`-17.2%`** | `22.3 KB / 132` |
+| `BenchParseNacosInstancesInto` (reusable `List[ServiceInstance]`) | **`33.6 us`** | **`-12.3%`** | `20.4 KB / 130` |
+| `BenchParseNacosInstances` (`32–33` Nacos v2 JSON hosts) | **`33.7 us`** | **`-6.9%`** | `22.2 KB / 133` |
+| `BenchMd5ConfigDigestInto` (~3.9 KiB YAML, reusable `List[U8]`) | **`13.8 us`** | **`-23.8%`** | **`0 B / 0`** |
+| `BenchMd5ConfigDigest` (~3.9 KiB YAML config digest) | **`13.9 us`** | **`-15.2%`** | **`0 B / 0`** |
+| `BenchSelectWeightedInstance` (`32` mixed-weight instances) | **`65.1 ns`** | **`-13.0%`** | **`0 B / 0`** |
 
 ## Development
 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 3 --time 100ms .
 ```

@@ -1,0 +1,226 @@
+//! Zero-DOM streaming JSON scanner primitives shared by the Nacos and Consul fast paths.
+
+enum FastParseOutcome {
+	Matched(I64)
+	LimitExceeded
+	Fallback
+}
+
+@Inline
+@NoGC
+fun CJsonSkipWs(bs: Slice[U8], pos: I64) -> I64 {
+	let n = bs.Len()
+	if pos < n && bs[pos] > b' ' {
+		return pos
+	}
+	var p = pos
+	for p < n {
+		let b = bs[p]
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			p += 1
+		} else {
+			break
+		}
+	}
+	p
+}
+
+/// Scans an unescaped printable ASCII JSON string starting at `bs[pos] == '"'`.
+/// Returns closing `"` index, or `-1` on escapes/control/non-ASCII/EOF.
+@Inline
+@NoGC
+fun CJsonScanPlainStr(bs: Slice[U8], pos: I64) -> I64 {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'"' {
+		return -1
+	}
+	var p = pos + 1
+	for p < n {
+		let b = bs[p]
+		if b == b'"' {
+			return p
+		}
+		if b == b'\\' || b < 0x20u8 || b >= 0x80u8 {
+			return -1
+		}
+		p += 1
+	}
+	-1
+}
+
+@Inline
+@NoGC
+fun CJsonSliceEq(bs: Slice[U8], start: I64, end: I64, target: Slice[U8]) -> Bool {
+	let len = end - start
+	if len != target.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < len {
+		if bs[start + i] != target[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun CJsonScanNonNegInt(bs: Slice[U8], pos: I64) -> struct(I64, I64, Bool) {
+	let n = bs.Len()
+	if pos >= n {
+		return .(0, pos, false)
+	}
+	let first = bs[pos]
+	if first < b'0' || first > b'9' {
+		return .(0, pos, false)
+	}
+	if first == b'0' {
+		let next = pos + 1
+		if next < n &&
+				((bs[next] >= b'0' && bs[next] <= b'9') || bs[next] == b'.' || bs[next] == b'e' || bs[next] == b'E') {
+			return .(0, pos, false)
+		}
+		return .(0, next, true)
+	}
+	var acc: I64 = 0
+	var p = pos
+	for p < n && bs[p] >= b'0' && bs[p] <= b'9' {
+		let d = (bs[p] - b'0') as I64
+		if acc > (9223372036854775807 - d) / 10 {
+			return .(0, pos, false)
+		}
+		acc = acc * 10 + d
+		p += 1
+	}
+	if p < n && (bs[p] == b'.' || bs[p] == b'e' || bs[p] == b'E') {
+		return .(0, pos, false)
+	}
+	.(acc, p, true)
+}
+
+@NoGC
+fun CJsonScanWeightF64(bs: Slice[U8], pos: I64) -> struct(F64, I64, Bool) {
+	let n = bs.Len()
+	var p = pos
+	if p >= n {
+		return .(0.0, pos, false)
+	}
+	let neg = bs[p] == b'-'
+	if neg {
+		p += 1
+		if p >= n {
+			return .(0.0, pos, false)
+		}
+	}
+	let intStart = p
+	if bs[p] == b'0' {
+		p += 1
+		if p < n && bs[p] >= b'0' && bs[p] <= b'9' {
+			return .(0.0, pos, false)
+		}
+	} else if bs[p] >= b'1' && bs[p] <= b'9' {
+		for p < n && bs[p] >= b'0' && bs[p] <= b'9' {
+			p += 1
+		}
+	} else {
+		return .(0.0, pos, false)
+	}
+	if p - intStart > 12 {
+		return .(0.0, pos, false)
+	}
+	var intPart: I64 = 0
+	var i = intStart
+	for i < p {
+		intPart = intPart * 10 + (bs[i] - b'0') as I64
+		i += 1
+	}
+	var val = intPart as F64
+	if p < n && bs[p] == b'.' {
+		p += 1
+		let fracStart = p
+		var fracPart: I64 = 0
+		var scale: F64 = 1.0
+		for p < n && bs[p] >= b'0' && bs[p] <= b'9' {
+			if p - fracStart >= 9 {
+				return .(0.0, pos, false)
+			}
+			fracPart = fracPart * 10 + (bs[p] - b'0') as I64
+			scale = scale * 10.0
+			p += 1
+		}
+		if p == fracStart {
+			return .(0.0, pos, false)
+		}
+		val = val + fracPart as F64 / scale
+	}
+	if p < n && (bs[p] == b'e' || bs[p] == b'E') {
+		return .(0.0, pos, false)
+	}
+	if neg {
+		val = 0.0 - val
+	}
+	.(val, p, true)
+}
+
+@Inline
+@NoGC
+fun CJsonScanBool(bs: Slice[U8], pos: I64) -> struct(Bool, I64, Bool) {
+	let n = bs.Len()
+	if pos + 4 <= n && bs[pos] == b't' && bs[pos + 1] == b'r' && bs[pos + 2] == b'u' && bs[pos + 3] == b'e' {
+		return .(true, pos + 4, true)
+	}
+	if pos + 5 <= n && bs[pos] == b'f' && bs[pos + 1] == b'a' && bs[pos + 2] == b'l' &&
+			bs[pos + 3] == b's' && bs[pos + 4] == b'e' {
+		return .(false, pos + 5, true)
+	}
+	.(false, pos, false)
+}
+
+/// Parses a plain-ASCII string map `{ "k": "v", ... }` directly into `meta`.
+fun CJsonParsePlainStringMapInto(src: String, bs: Slice[U8], pos: I64, meta: Map[String, String]) -> struct(I64, Bool) {
+	let n = bs.Len()
+	var p = CJsonSkipWs(bs, pos)
+	if p >= n || bs[p] != b'{' {
+		return .(pos, false)
+	}
+	p = CJsonSkipWs(bs, p + 1)
+	if p >= n {
+		return .(pos, false)
+	}
+	if bs[p] == b'}' {
+		return .(p + 1, true)
+	}
+	for true {
+		let kEnd = CJsonScanPlainStr(bs, p)
+		if kEnd < 0 {
+			return .(pos, false)
+		}
+		let key = src.Slice(p + 1, kEnd)
+		if meta.Len() > 0 && meta.Has(key) {
+			return .(pos, false)
+		}
+		p = CJsonSkipWs(bs, kEnd + 1)
+		if p >= n || bs[p] != b':' {
+			return .(pos, false)
+		}
+		p = CJsonSkipWs(bs, p + 1)
+		let vEnd = CJsonScanPlainStr(bs, p)
+		if vEnd < 0 {
+			return .(pos, false)
+		}
+		meta.Set(key, src.Slice(p + 1, vEnd))
+		p = CJsonSkipWs(bs, vEnd + 1)
+		if p >= n {
+			return .(pos, false)
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b'}' {
+			return .(p + 1, true)
+		} else {
+			return .(pos, false)
+		}
+	}
+	.(pos, false)
+}

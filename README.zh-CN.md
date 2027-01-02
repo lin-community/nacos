@@ -43,7 +43,7 @@
 
 ```toml
 [dependencies]
-"lin-community/nacos" = "0.1.4"
+"lin-community/nacos" = "0.1.6"
 ```
 
 ## 快速开始
@@ -119,27 +119,28 @@ fun ExampleConsul() {
 - 不含内置服务端与 Raft 共识。
 - 零 `unsafe`、零 FFI；网络客户端需要 `BuildTarget.HAS_NET`。
 
-## 性能基准（`Lin 0.22.0-rc.1`，Apple M6 `aarch64-macos`，`samples=5, time=200ms`）
+## 性能基准（`Lin 0.22.0`，`aarch64-macos`，`--opt speed`，`samples=3, time=100ms`）
 
-实跑 `lin bench . --samples 5 --time 200ms`：
+实跑 `lin bench --opt speed --time 100ms --samples 3 .`：
 
-| 基准用例 | `0.1.3` 基线 | `0.1.4` | 加速比 | 每次分配（`0.1.3` → `0.1.4`） |
-| :--- | ---: | ---: | ---: | :--- |
-| `BenchParseConsulServicesInto`（复用 `List[ServiceInstance]`） | `281.0 us` | **`42.0 us`** | **6.69x** | `175.3 KB / 984` → **`20.4 KB / 130`** |
-| `BenchParseConsulServices`（32–33 条 Consul 健康服务） | `281.0 us` | **`42.1 us`** | **6.67x** | `175.3 KB / 984` → **`22.4 KB / 132`** |
-| `BenchParseNacosInstancesInto`（复用 `List[ServiceInstance]`） | `159.4 us` | **`31.0 us`** | **5.14x** | `74.8 KB / 407` → **`20.3 KB / 130`** |
-| `BenchParseNacosInstances`（32–33 条 Nacos v2 JSON 实例） | `159.4 us` | **`31.3 us`** | **5.09x** | `74.8 KB / 407` → **`22.1 KB / 132`** |
-| `BenchMd5ConfigDigestInto`（~3.9 KiB YAML，复用 `List[U8]`） | `44.4 us` | **`13.4 us`** | **3.31x** | **`0 B / 0`** |
-| `BenchMd5ConfigDigest`（~3.9 KiB YAML 配置摘要） | `44.4 us` | **`13.4 us`** | **3.31x** | `36 B / 1` |
-| `BenchSelectWeightedInstance`（32 个混合权重实例挑选） | `88.8 ns` | **`65.9 ns`** | **1.35x** | **`0 B / 0`** |
+| 基准用例 | `0.1.6` 中位数 | 相对 `pre_opt`（`0.1.5`） | 每次分配 |
+| :--- | ---: | ---: | :--- |
+| `BenchParseConsulServicesInto`（复用 `List[ServiceInstance]`） | **`44.0 us`** | **`-14.1%`** | `20.3 KB / 130` |
+| `BenchParseConsulServices`（32–33 条 Consul 健康服务） | **`44.5 us`** | **`-17.2%`** | `22.3 KB / 132` |
+| `BenchParseNacosInstancesInto`（复用 `List[ServiceInstance]`） | **`33.6 us`** | **`-12.3%`** | `20.4 KB / 130` |
+| `BenchParseNacosInstances`（32–33 条 Nacos v2 JSON 实例） | **`33.7 us`** | **`-6.9%`** | `22.2 KB / 133` |
+| `BenchMd5ConfigDigestInto`（~3.9 KiB YAML，复用 `List[U8]`） | **`13.8 us`** | **`-23.8%`** | **`0 B / 0`** |
+| `BenchMd5ConfigDigest`（~3.9 KiB YAML 配置摘要） | **`13.9 us`** | **`-15.2%`** | **`0 B / 0`** |
+| `BenchSelectWeightedInstance`（32 个混合权重实例挑选） | **`65.1 ns`** | **`-13.0%`** | **`0 B / 0`** |
 
 ## 本地校验命令
 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 3 --time 100ms .
 ```

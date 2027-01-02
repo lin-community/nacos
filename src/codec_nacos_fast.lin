@@ -1,0 +1,395 @@
+//! Zero-DOM streaming fast-path parser for Nacos v2/v1 service instance payloads,
+//! with automatic fallback to strict `std.json` decoding.
+
+/// Parses a single Nacos host JSON object starting at `bs[pos] == '{'` and appends to `out`.
+fun CJsonParseNacosHostItem(src: String, bs: Slice[U8], pos: I64, out: List[ServiceInstance]) -> struct(I64, Bool) {
+	let n = bs.Len()
+	if pos >= n || bs[pos] != b'{' {
+		return .(pos, false)
+	}
+	var p = CJsonSkipWs(bs, pos + 1)
+	if p >= n || bs[p] == b'}' {
+		return .(pos, false)
+	}
+	var ip = ""
+	var hasIp = false
+	var port: I64 = 0
+	var hasPort = false
+	var weight: F64 = 1.0
+	var healthy = true
+	var enabled = true
+	let meta: Map[String, String] = [:]
+	var seen: U32 = 0u32
+
+	for true {
+		let kEnd = CJsonScanPlainStr(bs, p)
+		if kEnd < 0 {
+			return .(pos, false)
+		}
+		let ks = p + 1
+		let kLen = kEnd - ks
+		p = CJsonSkipWs(bs, kEnd + 1)
+		if p >= n || bs[p] != b':' {
+			return .(pos, false)
+		}
+		p = CJsonSkipWs(bs, p + 1)
+		if kLen == 2 && bs[ks] == b'i' && bs[ks + 1] == b'p' {
+			if (seen & 1u32) != 0u32 {
+				return .(pos, false)
+			}
+			seen = seen | 1u32
+			let vEnd = CJsonScanPlainStr(bs, p)
+			if vEnd < 0 {
+				return .(pos, false)
+			}
+			ip = src.Slice(p + 1, vEnd)
+			hasIp = true
+			p = vEnd + 1
+		} else if kLen == 4 && CJsonSliceEq(bs, ks, kEnd, b"port") {
+			if (seen & 2u32) != 0u32 {
+				return .(pos, false)
+			}
+			seen = seen | 2u32
+			let ir = CJsonScanNonNegInt(bs, p)
+			if !ir.2 || ir.0 < 1 || ir.0 > 65535 {
+				return .(pos, false)
+			}
+			port = ir.0
+			hasPort = true
+			p = ir.1
+		} else if kLen == 6 && CJsonSliceEq(bs, ks, kEnd, b"weight") {
+			if (seen & 4u32) != 0u32 {
+				return .(pos, false)
+			}
+			seen = seen | 4u32
+			let wr = CJsonScanWeightF64(bs, p)
+			if !wr.2 {
+				return .(pos, false)
+			}
+			weight = wr.0
+			p = wr.1
+		} else if kLen == 7 && bs[ks] == b'h' && CJsonSliceEq(bs, ks, kEnd, b"healthy") {
+			if (seen & 8u32) != 0u32 {
+				return .(pos, false)
+			}
+			seen = seen | 8u32
+			let br = CJsonScanBool(bs, p)
+			if !br.2 {
+				return .(pos, false)
+			}
+			healthy = br.0
+			p = br.1
+		} else if kLen == 7 && bs[ks] == b'e' && CJsonSliceEq(bs, ks, kEnd, b"enabled") {
+			if (seen & 16u32) != 0u32 {
+				return .(pos, false)
+			}
+			seen = seen | 16u32
+			let br = CJsonScanBool(bs, p)
+			if !br.2 {
+				return .(pos, false)
+			}
+			enabled = br.0
+			p = br.1
+		} else if kLen == 8 && CJsonSliceEq(bs, ks, kEnd, b"metadata") {
+			if (seen & 32u32) != 0u32 {
+				return .(pos, false)
+			}
+			seen = seen | 32u32
+			let mr = CJsonParsePlainStringMapInto(src, bs, p, meta)
+			if !mr.1 {
+				return .(pos, false)
+			}
+			p = mr.0
+		} else {
+			return .(pos, false)
+		}
+		p = CJsonSkipWs(bs, p)
+		if p >= n {
+			return .(pos, false)
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b'}' {
+			p += 1
+			break
+		} else {
+			return .(pos, false)
+		}
+	}
+	if !hasIp || !hasPort {
+		return .(pos, false)
+	}
+	out.Push(ServiceInstance{
+		ip: ip
+		port: port
+		weight: weight
+		healthy: healthy && enabled
+		metadata: meta
+	})
+	.(p, true)
+}
+
+fun CJsonParseNacosHostsArray(
+	src: String,
+	bs: Slice[U8],
+	pos: I64,
+	limits: RegistryLimits,
+	out: List[ServiceInstance],
+) -> struct(I64, I64) {
+	// Returns .(nextPos, status): status 0=ok, 1=limitExceeded, 2=fallback
+	let n = bs.Len()
+	var p = CJsonSkipWs(bs, pos)
+	if p >= n || bs[p] != b'[' {
+		return .(pos, 2)
+	}
+	p = CJsonSkipWs(bs, p + 1)
+	if p >= n {
+		return .(pos, 2)
+	}
+	if bs[p] == b']' {
+		return .(p + 1, 0)
+	}
+	for true {
+		if out.Len() >= limits.maxInstances {
+			return .(p, 1)
+		}
+		let item = CJsonParseNacosHostItem(src, bs, p, out)
+		if !item.1 {
+			return .(pos, 2)
+		}
+		p = CJsonSkipWs(bs, item.0)
+		if p >= n {
+			return .(pos, 2)
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b']' {
+			return .(p + 1, 0)
+		} else {
+			return .(pos, 2)
+		}
+	}
+	.(pos, 2)
+}
+
+fun TryFastParseNacosInstancesInto(
+	jsonText: String,
+	limits: RegistryLimits,
+	out: List[ServiceInstance],
+) -> FastParseOutcome {
+	let bs = jsonText.Bytes()
+	let n = bs.Len()
+	var p = CJsonSkipWs(bs, 0)
+	if p >= n || bs[p] != b'{' {
+		return .Fallback
+	}
+	p = CJsonSkipWs(bs, p + 1)
+	if p >= n || bs[p] == b'}' {
+		return .Fallback
+	}
+	out.Clear()
+	var seen: U32 = 0u32
+	var hasCode = false
+	var hasData = false
+	var hasHosts = false
+	for true {
+		let kEnd = CJsonScanPlainStr(bs, p)
+		if kEnd < 0 {
+			return .Fallback
+		}
+		let ks = p + 1
+		p = CJsonSkipWs(bs, kEnd + 1)
+		if p >= n || bs[p] != b':' {
+			return .Fallback
+		}
+		p = CJsonSkipWs(bs, p + 1)
+		if CJsonSliceEq(bs, ks, kEnd, b"code") {
+			if (seen & 1u32) != 0u32 {
+				return .Fallback
+			}
+			seen = seen | 1u32
+			let ir = CJsonScanNonNegInt(bs, p)
+			if !ir.2 || ir.0 != 0 {
+				return .Fallback
+			}
+			hasCode = true
+			p = ir.1
+		} else if CJsonSliceEq(bs, ks, kEnd, b"message") {
+			if (seen & 2u32) != 0u32 {
+				return .Fallback
+			}
+			seen = seen | 2u32
+			let vEnd = CJsonScanPlainStr(bs, p)
+			if vEnd < 0 {
+				return .Fallback
+			}
+			p = vEnd + 1
+		} else if CJsonSliceEq(bs, ks, kEnd, b"data") {
+			if (seen & 4u32) != 0u32 || hasHosts {
+				return .Fallback
+			}
+			seen = seen | 4u32
+			if p >= n || bs[p] != b'{' {
+				return .Fallback
+			}
+			p = CJsonSkipWs(bs, p + 1)
+			if p >= n || bs[p] == b'}' {
+				return .Fallback
+			}
+			let dkEnd = CJsonScanPlainStr(bs, p)
+			if dkEnd < 0 || !CJsonSliceEq(bs, p + 1, dkEnd, b"hosts") {
+				return .Fallback
+			}
+			p = CJsonSkipWs(bs, dkEnd + 1)
+			if p >= n || bs[p] != b':' {
+				return .Fallback
+			}
+			let hr = CJsonParseNacosHostsArray(jsonText, bs, p + 1, limits, out)
+			if hr.1 == 1 {
+				return .LimitExceeded
+			}
+			if hr.1 != 0 {
+				return .Fallback
+			}
+			p = CJsonSkipWs(bs, hr.0)
+			if p >= n || bs[p] != b'}' {
+				return .Fallback
+			}
+			p += 1
+			hasData = true
+		} else if CJsonSliceEq(bs, ks, kEnd, b"hosts") {
+			if (seen & 8u32) != 0u32 || hasData {
+				return .Fallback
+			}
+			seen = seen | 8u32
+			let hr = CJsonParseNacosHostsArray(jsonText, bs, p, limits, out)
+			if hr.1 == 1 {
+				return .LimitExceeded
+			}
+			if hr.1 != 0 {
+				return .Fallback
+			}
+			p = hr.0
+			hasHosts = true
+		} else {
+			return .Fallback
+		}
+		p = CJsonSkipWs(bs, p)
+		if p >= n {
+			return .Fallback
+		}
+		if bs[p] == b',' {
+			p = CJsonSkipWs(bs, p + 1)
+		} else if bs[p] == b'}' {
+			p += 1
+			break
+		} else {
+			return .Fallback
+		}
+	}
+	if CJsonSkipWs(bs, p) != n {
+		return .Fallback
+	}
+	if (hasCode && hasData && !hasHosts) || (!hasCode && !hasData && hasHosts) {
+		return .Matched(out.Len())
+	}
+	.Fallback
+}
+
+/// Parses a Nacos v2 (`{"code":0,"data":{"hosts":[...]}}`) or v1 (`{"hosts":[...]}`)
+/// instance list JSON payload into `out` (clearing `out` first), returning the count parsed.
+pub fun ParseNacosInstancesInto(
+	jsonText: String,
+	limits: RegistryLimits,
+	out: List[ServiceInstance],
+) -> I64 ! RegistryError {
+	match TryFastParseNacosInstancesInto(jsonText, limits, out) {
+		.Matched(cnt) => return .Ok(cnt)
+		.LimitExceeded => {
+			out.Clear()
+			return .Err(RegistryError.LimitExceeded("instance count exceeds maxInstances (" + limits.maxInstances.ToString() + ")"))
+		}
+		.Fallback => {}
+	}
+	out.Clear()
+	let root = try ParseJsonStrict(jsonText)
+	let hostsVal = match root.Get("code") {
+		.Some(_) => {
+			let code = root.GetInt("code") ?? -1
+			if code != 0 {
+				let msg = root.GetStr("message") ?? "nacos instance list error"
+				return .Err(RegistryError.Http(500, msg))
+			}
+			match root.Get("data") {
+				.Some(d) => {
+					match d.GetArr("hosts") {
+						.Some(arr) => arr
+						.None => {
+							match d.AsArr() {
+								.Some(arr2) => arr2
+								.None => return .Ok(0)
+							}
+						}
+					}
+				}
+				.None => return .Ok(0)
+			}
+		}
+		.None => {
+			match root.GetArr("hosts") {
+				.Some(arr) => arr
+				.None => return .Err(RegistryError.Parse("nacos response missing hosts array"))
+			}
+		}
+	}
+	if hostsVal.Len() > limits.maxInstances {
+		return .Err(RegistryError.LimitExceeded("instance count exceeds maxInstances (" + limits.maxInstances.ToString() + ")"))
+	}
+	out.Reserve(hostsVal.Len())
+	var i: I64 = 0
+	for i < hostsVal.Len() {
+		let h = hostsVal[i]
+		let ip = match h.GetStr("ip") {
+			.Some(s) => s
+			.None => return .Err(RegistryError.Parse("nacos instance missing ip"))
+		}
+		let port = match h.GetInt("port") {
+			.Some(p) => p
+			.None => return .Err(RegistryError.Parse("nacos instance missing port"))
+		}
+		if port < 1 || port > 65535 {
+			return .Err(RegistryError.Parse("nacos instance has invalid port"))
+		}
+		let weight = ReadJsonWeight(h, "weight")
+		let healthy = h.GetBool("healthy") ?? true
+		let enabled = h.GetBool("enabled") ?? true
+		let meta = ReadJsonMetadata(h, "metadata")
+		out.Push(ServiceInstance{
+			ip: ip
+			port: port
+			weight: weight
+			healthy: healthy && enabled
+			metadata: meta
+		})
+		i += 1
+	}
+	.Ok(out.Len())
+}
+
+/// Parses a Nacos v2 (`{"code":0,"data":{"hosts":[...]}}`) or v1 (`{"hosts":[...]}`)
+/// instance list JSON payload, enforcing `limits.maxInstances` before materializing all items.
+pub fun ParseNacosInstances(jsonText: String, limits: RegistryLimits) -> List[ServiceInstance] ! RegistryError {
+	let est = if jsonText.Len() > 128 {
+		let e = jsonText.Len() / 96
+		if e > limits.maxInstances {
+			limits.maxInstances
+		} else {
+			e
+		}
+	} else {
+		4
+	}
+	let out = List[ServiceInstance].WithCapacity(est)
+	_ = try ParseNacosInstancesInto(jsonText, limits, out)
+	.Ok(out)
+}

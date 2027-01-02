@@ -1,7 +1,7 @@
 //! Pure-Lin Nacos v2 HTTP OpenAPI client (`NacosClient`).
 //!
 //! Wraps `grove.http` with `resilience.RetryPolicy` backoff retries, optional
-//! `/nacos/v1/auth/login` token caching (protected by a `Channel[Bool]` mutex),
+//! `/nacos/v1/auth/login` token caching (protected by `std.sync.RwLock`),
 //! strict input validation, and weighted healthy instance selection.
 
 @file:When(BuildTarget.HAS_NET)
@@ -10,6 +10,8 @@ import grove.err as gerr
 import grove.http as ghttp
 import resilience
 import std.rand
+import std.strings
+import std.sync
 import std.time
 
 @When(BuildTarget.HAS_THREADS)
@@ -130,26 +132,24 @@ fun SendWithRetry(
 	.Err(lastErr)
 }
 
+fun BuildUrlWithQuery(baseUrl: String, path: String, params: List[struct(String, String)]) -> String {
+	let sb = StringBuilder.WithCapacity(baseUrl.Len() + path.Len() + params.Len() * 24)
+	sb.Append(baseUrl)
+	sb.Append(path)
+	var i: I64 = 0
+	for i < params.Len() {
+		sb.AppendByte(if i == 0 { b'?' } else { b'&' })
+		sb.Append(params[i].0)
+		sb.AppendByte(b'=')
+		sb.Append(UrlEncodeQuery(params[i].1))
+		i += 1
+	}
+	sb.Build()
+}
+
 struct NacosMutableState {
-	lock: Channel[Bool]
 	accessToken: String
 	rrCursor: I64
-}
-
-fun NewNacosState() -> ^NacosMutableState {
-	let sem = Channel[Bool].New(1)
-	_ = sem.TrySend(true)
-	box NacosMutableState{ lock: sem; accessToken: ""; rrCursor: 0 }
-}
-
-fun LockNacosState(st: ^NacosMutableState) {
-	let sem = (*st).lock
-	_ = <-sem
-}
-
-fun UnlockNacosState(st: ^NacosMutableState) {
-	let sem = (*st).lock
-	_ = sem.TrySend(true)
 }
 
 /// Pure-Lin client for Nacos v2 HTTP OpenAPI (config center + naming/service discovery).
@@ -157,7 +157,7 @@ pub struct NacosClient {
 	cfg: NacosConfig
 	baseUrl: String
 	http: ghttp.Client
-	state: ^NacosMutableState
+	state: sync.RwLock[NacosMutableState]
 }
 
 def NacosClient {
@@ -178,7 +178,7 @@ def NacosClient {
 			cfg: cfg
 			baseUrl: baseUrl
 			http: http
-			state: NewNacosState()
+			state: sync.RwLock[NacosMutableState].New(NacosMutableState{ accessToken: ""; rrCursor: 0 })
 		})
 	}
 
@@ -198,31 +198,24 @@ def NacosClient {
 	}
 
 	fun CachedToken(self) -> String {
-		let st = self.state
-		LockNacosState(st)
-		defer {
-			UnlockNacosState(st)
-		}
-		(*st).accessToken
+		var guard = self.state.Read()
+		let tok = guard.Get().accessToken
+		guard.Unlock()
+		tok
 	}
 
 	fun SetCachedToken(self, tok: String) {
-		let st = self.state
-		LockNacosState(st)
-		defer {
-			UnlockNacosState(st)
-		}
-		(*st).accessToken = tok
+		var guard = self.state.Write()
+		guard.Get().accessToken = tok
+		guard.Unlock()
 	}
 
 	fun NextCursor(self) -> I64 {
-		let st = self.state
-		LockNacosState(st)
-		defer {
-			UnlockNacosState(st)
-		}
-		let c = (*st).rrCursor
-		(*st).rrCursor = c + 1
+		var guard = self.state.Write()
+		let st = guard.Get()
+		let c = st.rrCursor
+		st.rrCursor = c + 1
+		guard.Unlock()
 		c
 	}
 
@@ -262,8 +255,13 @@ def NacosClient {
 		if forceRefresh || tok.Len() == 0 {
 			tok = try self.Login()
 		}
-		let sep = if url.Contains("?") { "&" } else { "?" }
-		.Ok(url + sep + "accessToken=" + UrlEncodeQuery(tok))
+		let encTok = UrlEncodeQuery(tok)
+		let sb = StringBuilder.WithCapacity(url.Len() + 14 + encTok.Len())
+		sb.Append(url)
+		sb.AppendByte(if url.Contains("?") { b'&' } else { b'?' })
+		sb.Append("accessToken=")
+		sb.Append(encTok)
+		.Ok(sb.Build())
 	}
 
 	fun DoAuthed(
@@ -288,8 +286,11 @@ def NacosClient {
 	pub fun GetConfig(self, dataId: String, group: String) -> String ! RegistryError {
 		try ValidateIdentifier("dataId", dataId, false)
 		let grp = try self.ResolveGroup(group)
-		let url = self.baseUrl + "/nacos/v2/cs/config?dataId=" + UrlEncodeQuery(dataId) + "&group=" +
-			UrlEncodeQuery(grp) + "&namespaceId=" + UrlEncodeQuery(self.cfg.namespace)
+		let url = BuildUrlWithQuery(
+			self.baseUrl,
+			"/nacos/v2/cs/config",
+			[.("dataId", dataId), .("group", grp), .("namespaceId", self.cfg.namespace)],
+		)
 		let headers: List[struct(String, String)] = []
 		let resp = try self.DoAuthed("GET", url, "", "", headers, self.cfg.limits.timeoutMs)
 		if resp.status == 404 {
@@ -339,8 +340,11 @@ def NacosClient {
 	pub fun RemoveConfig(self, dataId: String, group: String) -> Bool ! RegistryError {
 		try ValidateIdentifier("dataId", dataId, false)
 		let grp = try self.ResolveGroup(group)
-		let url = self.baseUrl + "/nacos/v2/cs/config?dataId=" + UrlEncodeQuery(dataId) + "&group=" +
-			UrlEncodeQuery(grp) + "&namespaceId=" + UrlEncodeQuery(self.cfg.namespace)
+		let url = BuildUrlWithQuery(
+			self.baseUrl,
+			"/nacos/v2/cs/config",
+			[.("dataId", dataId), .("group", grp), .("namespaceId", self.cfg.namespace)],
+		)
 		let headers: List[struct(String, String)] = []
 		let resp = try self.DoAuthed("DELETE", url, "", "", headers, self.cfg.limits.timeoutMs)
 		if resp.status == 404 {
@@ -397,10 +401,14 @@ def NacosClient {
 	pub fun DeregisterInstance(self, serviceName: String, inst: ServiceInstance) -> Bool ! RegistryError {
 		try ValidateIdentifier("serviceName", serviceName, false)
 		try ValidateInstance(inst)
-		let url = self.baseUrl + "/nacos/v2/ns/instance?serviceName=" + UrlEncodeQuery(serviceName) +
-			"&groupName=" + UrlEncodeQuery(self.cfg.group) + "&namespaceId=" +
-			UrlEncodeQuery(self.cfg.namespace) + "&ip=" + UrlEncodeQuery(inst.ip) + "&port=" +
-			inst.port.ToString() + "&ephemeral=true"
+		let url = BuildUrlWithQuery(self.baseUrl, "/nacos/v2/ns/instance", [
+			.("serviceName", serviceName),
+			.("groupName", self.cfg.group),
+			.("namespaceId", self.cfg.namespace),
+			.("ip", inst.ip),
+			.("port", inst.port.ToString()),
+			.("ephemeral", "true"),
+		])
 		let headers: List[struct(String, String)] = []
 		let resp = try self.DoAuthed("DELETE", url, "", "", headers, self.cfg.limits.timeoutMs)
 		if resp.status == 401 || resp.status == 403 {
@@ -446,9 +454,12 @@ def NacosClient {
 	/// Lists healthy instances for `serviceName` via `GET /nacos/v2/ns/instance/list`.
 	pub fun ListHealthyInstances(self, serviceName: String) -> List[ServiceInstance] ! RegistryError {
 		try ValidateIdentifier("serviceName", serviceName, false)
-		let url = self.baseUrl + "/nacos/v2/ns/instance/list?serviceName=" + UrlEncodeQuery(serviceName) +
-			"&groupName=" + UrlEncodeQuery(self.cfg.group) + "&namespaceId=" +
-			UrlEncodeQuery(self.cfg.namespace) + "&healthyOnly=true"
+		let url = BuildUrlWithQuery(self.baseUrl, "/nacos/v2/ns/instance/list", [
+			.("serviceName", serviceName),
+			.("groupName", self.cfg.group),
+			.("namespaceId", self.cfg.namespace),
+			.("healthyOnly", "true"),
+		])
 		let headers: List[struct(String, String)] = []
 		let resp = try self.DoAuthed("GET", url, "", "", headers, self.cfg.limits.timeoutMs)
 		if resp.status == 401 || resp.status == 403 {

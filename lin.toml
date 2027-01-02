@@ -1,6 +1,6 @@
 [package]
 name = "nacos"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin Nacos 2.x (HTTP OpenAPI + gRPC 9848 bidirectional push codecs & HeartbeatManager) and Consul HTTP API client."

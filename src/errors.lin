@@ -49,11 +49,13 @@ pub struct RegistryError {
 
 def RegistryError {
 	/// Creates an error with explicit `kind` and `message`.
+	@Cold
 	pub fun New(kind: RegistryErrorKind, message: String) -> RegistryError {
 		RegistryError{ kind: kind; message: message; status: 0 }
 	}
 
 	/// Creates an HTTP-originated error capturing the status code.
+	@Cold
 	pub fun WithStatus(kind: RegistryErrorKind, status: I64, message: String) -> RegistryError {
 		RegistryError{ kind: kind; message: message; status: status }
 	}
@@ -111,6 +113,7 @@ def RegistryError {
 
 def RegistryError: ToString {
 	/// Formats as `"nacos: <Kind>: <message>"` (or with HTTP status when present).
+	@Cold
 	pub fun ToString(self) -> String {
 		let head = if self.status > 0 {
 			"nacos: " + self.kind.ToString() + "(" + self.status.ToString() + ")"

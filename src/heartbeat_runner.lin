@@ -7,7 +7,7 @@ import std.time
 
 struct HeartbeatInner {
 	stats: HeartbeatStats
-	stopCh: ?Channel[Bool]
+	stopCh: ?Channel[Unit]
 	worker: ?Task[Bool]
 }
 
@@ -17,7 +17,7 @@ pub struct HeartbeatManager {
 	inner: sync.RwLock[HeartbeatInner]
 }
 
-fun SleepOrStop(stopCh: Channel[Bool], totalMs: I64) -> Bool {
+fun SleepOrStop(stopCh: Channel[Unit], totalMs: I64) -> Bool {
 	let start = time.NowNanos()
 	let stepMs: I64 = 5
 	for true {
@@ -71,7 +71,7 @@ def HeartbeatManager {
 			guard.Unlock()
 			return .Err(RegistryError.InvalidConfig("heartbeat manager is already running"))
 		}
-		let stopCh = Channel[Bool].New(1)
+		let stopCh = Channel[Unit].New(1)
 		st.stats.state = .Running
 		st.stopCh = .Some(stopCh)
 
@@ -154,7 +154,7 @@ def HeartbeatManager {
 
 	/// Signals the background heartbeat goroutine to stop and waits for clean termination (idempotent).
 	pub fun Stop(self) {
-		var stopChOpt: ?Channel[Bool] = .None
+		var stopChOpt: ?Channel[Unit] = .None
 		var workerOpt: ?Task[Bool] = .None
 		var guard = self.inner.Write()
 		let st = guard.Get()
@@ -169,7 +169,7 @@ def HeartbeatManager {
 
 		if let .Some(ch0) = stopChOpt {
 			var ch = ch0
-			_ = ch.TrySend(true)
+			_ = ch.TrySend(.())
 			ch.Close()
 		}
 		if let .Some(task) = workerOpt {
